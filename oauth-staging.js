@@ -2,10 +2,10 @@ import { DurableObject } from "cloudflare:workers";
 import { createOAuthGateway } from "./oauth-gateway.js";
 import { createWorker } from "./worker.js";
 import { StagingApprovalLedger } from "./staging-approval-ledger.js";
-import { createStagingOptions, stagingOrigin } from "./staging-links.js";
+import { createAmazonCreateOnlyOptions, createStagingOptions, stagingOrigin } from "./staging-links.js";
 
 const readWorker = createWorker(createStagingOptions(false));
-const writeWorker = createWorker(createStagingOptions(true));
+const writeWorker = createWorker(createAmazonCreateOnlyOptions());
 
 export default createOAuthGateway({
   origin: stagingOrigin,

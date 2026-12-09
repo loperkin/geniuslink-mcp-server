@@ -337,7 +337,7 @@ async function apply(plan, env, account, original, verify = () => true, priorInv
   const savedRows = await inventory(env, account);
   let row;
   if (generated) {
-    const matches = savedRows.filter(saved => sameProduct(saved, url));
+    const matches = savedRows.filter(saved => sameHardwareProduct(saved, url));
     if (matches.length > 1) throw new Error("Multiple links match the exact product after create; do not retry");
     row = matches[0];
     if (row && (!/^[A-Za-z0-9]{1,80}$/.test(row.shortCode) ||
@@ -350,6 +350,10 @@ async function apply(plan, env, account, original, verify = () => true, priorInv
       (generated ? "; no exact product link in inventory. Do not retry blindly" :
         "; no matching short code in inventory. Do not retry blindly") +
       (validation ? ". Validation: " + validation : ""));
+  }
+  if (generated) {
+    if (!await verify(row)) throw new Error("Write outcome unverified; do not retry the create");
+    return { status: "readback_verified", scope: "saved_configuration_and_affiliate_redirect", ...candidate(row) };
   }
   if (!row || row.groupId !== groupId || row.archived || row.productUrl !== url ||
       row.mode?.toLowerCase() !== "simple" || row.hasOverride !== false ||
@@ -460,6 +464,74 @@ function safeHardwareRoute(row, url, groupId) {
     routesTo(row.destinationUrl, url);
 }
 
+// The vendor's saved Amazon listing can have display parameters, and the
+// saved destination can be a Geniuslink proxy rather than a direct URL.
+const productParams = new Set(["linkCode", "th", "psc", "language"]);
+function secureUrl(value) {
+  if (typeof value !== "string" || value.length > 2000 || !/^https:\/\//.test(value) ||
+      /[\\\x00-\x20\x7f]/.test(value)) return null;
+  try {
+    const u = new URL(value);
+    return u.username || u.password || u.port || value.includes("#") ? null : u;
+  } catch { return null; }
+}
+
+function amazonProduct(value, expected, redirect = false) {
+  const u = secureUrl(value);
+  const path = new URL(expected).pathname;
+  return u && ["www.amazon.com", "amazon.com"].includes(u.hostname) &&
+    (u.pathname === path || (redirect && (u.pathname === path + "/" ||
+      (u.pathname.startsWith(path + "/ref=") && /^[A-Za-z0-9_-]+$/.test(u.pathname.slice(path.length + 5))))))
+    ? u : null;
+}
+
+function uniqueAllowed(params, allowed) {
+  const keys = [...params.keys()];
+  return new Set(keys).size === keys.length && keys.every(key => allowed.has(key));
+}
+
+function hardwareProxy(value) {
+  const u = secureUrl(value);
+  if (!u || u.hostname !== "geni.us" || u.pathname !== "/Proxy.ashx" ||
+      [...u.searchParams.keys()].length !== 2 ||
+      !uniqueAllowed(u.searchParams, new Set(["TSID", "GR_URL"]))) return null;
+  const tsid = u.searchParams.get("TSID"), destination = u.searchParams.get("GR_URL");
+  return tsid && destination ? { tsid, destination } : null;
+}
+
+function sameHardwareProduct(row, url) {
+  const proxy = hardwareProxy(row.destinationUrl);
+  return sameProduct(row, url) || Boolean(proxy && amazonProduct(proxy.destination, url));
+}
+
+function hardwareAffiliateTag(env) {
+  const tag = env.GENIUSLINK_HARDWARE_AMAZON_US_TAG;
+  if (!matches(tag, /^[A-Za-z0-9-]{1,64}-20$/)) throw new Error("Expected Amazon US affiliate tag is not configured");
+  return tag;
+}
+
+async function verifyHardwareCreate(row, url, groupId, tag) {
+  if (!row || row.domain !== "geni.us" || !matches(row.shortCode, /^[A-Za-z0-9]{1,80}$/) ||
+      row.groupId !== groupId || row.archived || row.mode?.toLowerCase() !== "simple" ||
+      row.hasOverride !== false || ![false, null].includes(row.affiliationDisabled) ||
+      row.skipAffiliateRedirect !== false) return false;
+  const product = amazonProduct(row.productUrl, url);
+  const proxy = hardwareProxy(row.destinationUrl);
+  if (!product || !uniqueAllowed(product.searchParams, productParams) ||
+      (row.destinationUrl !== url && (!proxy || proxy.tsid !== String(groupId) ||
+        proxy.destination !== url))) return false;
+  // Do not follow redirects, forward API credentials, or expose Location.
+  try {
+    const response = await fetch(new URL("/" + row.shortCode, "https://geni.us"), {
+      method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(6000)
+    });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return false;
+    const target = amazonProduct(response.headers.get("Location"), url, true);
+    const tags = target?.searchParams.getAll("tag");
+    return Boolean(tags?.length === 1 && tags[0] === tag);
+  } catch { return false; }
+}
+
 async function hardwareMutation(name, args, env) {
   const isCreate = name === createHardware;
   if (!exactKeys(args, isCreate ? ["asin"] : ["shortCode", "expectedAsin", "asin"]) ||
@@ -476,14 +548,17 @@ async function hardwareMutation(name, args, env) {
   const url = cleanHardwareUrl(args.asin);
   // Validate the generated URL against the existing retailer allowlist too.
   approvedUrl(url, env, { direct: true });
+  const tag = isCreate ? hardwareAffiliateTag(env) : null;
   const rows = await inventory(env, account);
   const shortCode = isCreate ? null : args.shortCode;
   const original = isCreate ? null : findCode(rows, shortCode);
-  const duplicates = rows.filter(row => sameProduct(row, url) && (isCreate || row.shortCode !== shortCode));
+  const duplicates = rows.filter(row => (isCreate ? sameHardwareProduct(row, url) : sameProduct(row, url)) &&
+    (isCreate || row.shortCode !== shortCode));
   if (duplicates.length) {
-    const usable = duplicates.filter(row => safeHardwareRoute(row, url, groupId));
-    if (duplicates.length !== 1 || usable.length !== 1) throw new Error("Existing destination needs manual verification; do not duplicate");
-    return { status: "reuse_existing", ...candidate(usable[0]) };
+    const existing = duplicates[0];
+    if (duplicates.length !== 1 || !(isCreate ? await verifyHardwareCreate(existing, url, groupId, tag) :
+        safeHardwareRoute(existing, url, groupId))) throw new Error("Existing destination needs manual verification; do not duplicate");
+    return { status: "reuse_existing", ...candidate(existing) };
   }
   if (!isCreate && safeHardwareRoute(original, url, groupId)) return { status: "already_current", ...candidate(original) };
   if (!isCreate && (!safeHardwareRoute(original, cleanHardwareUrl(args.expectedAsin), groupId) ||
@@ -503,7 +578,8 @@ async function hardwareMutation(name, args, env) {
     throw new Error("Hardware operation consumed, expired, or unavailable; read back before retrying");
   }
   return apply({ action: isCreate ? "create" : "edit", groupId, shortCode, url }, env, account, original,
-    saved => safeHardwareRoute(saved, url, groupId), isCreate ? rows : null);
+    isCreate ? saved => verifyHardwareCreate(saved, url, groupId, tag) :
+      saved => safeHardwareRoute(saved, url, groupId), isCreate ? rows : null);
 }
 
 export function createHardwareWriteOptions() {

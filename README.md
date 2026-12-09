@@ -196,3 +196,9 @@ This is deliberately **not** a working API example; we won't guess parameter nam
 ## License
 
 MIT. Independent community project; not affiliated with Geniuslink.
+
+### Hardware staging: verify generated Amazon US links
+
+Configure `GENIUSLINK_HARDWARE_AMAZON_US_TAG` with the expected US tracking ID from the approved guide before enabling any hardware create policy. Leave it out of source and approval receipts. The exact account, group, ASIN list, expiry and durable one-use create claim remain required.
+
+A hardware create or reuse is verified only when the saved link has the expected Simple settings and target, and a public HEAD to the short link returns an immediate Amazon US redirect for the exact ASIN with exactly one matching affiliate tag. The checker does not follow redirects or send API credentials. A regional redirect, interstitial, timeout or unexpected response shape fails verification. An unverified create may still have succeeded; read the inventory and reconcile the existing link before taking any other action. Do not repeat the POST. This check does not widen hardware edit or production permissions.

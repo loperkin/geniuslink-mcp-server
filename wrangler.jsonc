@@ -9,5 +9,15 @@
       "binding": "OAUTH_KV",
       "id": "559a5b7e9e7a466ea502cc961a9cecd4"
     }
-  ]
+  ],
+  "keep_vars": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GENIUSLINK_HARDWARE_APPROVAL_LEDGER",
+        "class_name": "StagingWriteApprovals",
+        "script_name": "geniuslink-mcp-oauth-test"
+      }
+    ]
+  }
 }

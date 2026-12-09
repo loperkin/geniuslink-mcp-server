@@ -34,3 +34,9 @@ The Worker refuses MCP requests until `MCP_AUTH_TOKEN` is set. All MCP requests 
 Note: A deployed Worker is not the same as a successfully connected ChatGPT app. Do not expose its token or use it with untrusted clients.
 
 The original local stdio server remains available via `npm start`.
+
+## Scoped production hardware tools
+
+Existing `mcp:read` sessions retain analytics and cannot call create/edit. Only the GitHub owner can additionally consent to the separate, unchecked `mcp:write` scope; set `GENIUSLINK_PRODUCTION_WRITE_ENABLED=true` only after staging validation. The write flag does not confer a link grant. Independently provision the expiring exact-ASIN and exact-prior-state policy in `GENIUSLINK_HARDWARE_WRITE_POLICY`; without it all mutations fail closed. An edit is not in scope unless the existing link is dedicated, managed and granted explicitly. No global editing, no scratch tooling, and no automatic mutation retries.
+
+Production reuses the existing `StagingWriteApprovals` Durable Object namespace so a consumed claim can't be replayed across staging and production. Keep that binding through staging rollbacks. The read-only verifier needs the approved account, group and expected US affiliate tag in `GENIUSLINK_HARDWARE_VERIFY_ACCOUNT`, `GENIUSLINK_HARDWARE_VERIFY_GROUP`, and `GENIUSLINK_HARDWARE_AMAZON_US_TAG`. It uses Geniuslink's US preview and never changes a link. Use a normal short link (not the preview URL) on the website.

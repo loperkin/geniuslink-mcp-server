@@ -96,6 +96,7 @@ const worker = {
         } else {
           validate(name, args);
           data = await callGeniuslink(name, args, env);
+          if (name === "geniuslink_api_status" && options.getMode) data.mode = options.getMode();
         }
         return rpc(id, { content: [{ type: "text", text: JSON.stringify(data) }] });
       } catch (e) {

@@ -119,3 +119,45 @@ website and YouTube changes separately and preserve the existing short link.
 
 [Choice Pages feature](https://geniuslink.com/features/choice-pages/) ·
 [Geniuslink billing and click thresholds](https://intercom.geni.us/en/articles/1821917-pricing-faq)
+
+## Hardware-guide create-and-edit staging pilot (#84)
+
+The owner approved using the existing Geniuslink account for this narrowly
+bounded workflow. The preview tools remain available to read-only callers.
+The staging OAuth write scope **and** staging write flag are required for
+both write tools. Production configuration stays unchanged.
+
+The Cloudflare operator provisions `GENIUSLINK_HARDWARE_WRITE_POLICY` as
+version 1 JSON: `account`, `groupId`, `expiresAt` (within eight days),
+`createAsins` (at most 20), and `edits` (at most 20). This policy is
+operator-controlled, not supplied or fetched by an agent request. The
+normal weekly Amazon check prepares the exact policy-listed candidates; it
+does not grant itself new targets or publish. An edit entry is
+`{shortCode,fromAsin,toAsin,prior,placement:"hardware-guide-only"}`.
+Before issuing an edit entry, check actual short-code placements and record
+that the link is exclusive to this guide. The `prior` digest comes from
+a fresh plain-Simple edit preview. Never list links shared with videos,
+old guides or other surfaces. If in doubt, create or reuse a different link.
+Use an initial create-only policy for the 12 approved hardware ASINs, with
+`edits: []`, after a single live staging create validates provider behavior.
+
+Only the matching Geniuslink account inventory and policy group are
+eligible. Creates use canonical Amazon US ASIN-derived URLs and deterministic
+new codes; no custom affiliate tags. Edits require the exact existing ASIN,
+saved-state digest and plain Simple configuration. Archived, ambiguous,
+non-affiliated, and shared links cannot be mutated by these tools, and
+settings, billing, deletion and general editor access are not exposed.
+The existing account API key itself still has account-wide vendor authority:
+do not reuse it outside the existing protected Worker or copy its value.
+
+Do not enable until independently reviewed and exact rollout approved:
+verify the staging-only OAuth route, existing Cloudflare storage and
+write-flag defaults, and authenticated read-only status; check current
+Geniuslink allowance. Apply one exact initial policy in staging, create one
+new approved hardware ASIN, confirm saved Simple destination and actual
+Amazon US affiliate attribution, and then turn writes off and recheck.
+Do not retry an ambiguous write; reconcile inventory and dashboard state.
+There is no provider compare-and-swap, so avoid concurrent dashboard edits
+during a managed edit. If anything diverges, turn off the staging write flag,
+remove the active policy, and revert to the prior read-only Worker version.
+Publication of website changes and standing production access are separate.

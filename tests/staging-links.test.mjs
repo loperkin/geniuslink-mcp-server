@@ -21,7 +21,7 @@ const record = (url, code = "hwrU", extra = {}) => ({
   AffiliationDisabled: false, SkipAffiliateRedirect: false, HasOverride: false, LinkCreatorSetting: "Simple", ...extra
 });
 
-function fixture(t, startingRows, { timeout = false, editReadback = {}, username = "scratch", writeStatus = 200, writeFailure = {errorMessage:"Provider details not for chat"} } = {}) {
+function fixture(t, startingRows, { timeout = false, editReadback = {}, username = "scratch", writeStatus = 200, onCreate, writeFailure = {errorMessage:"Provider details not for chat"} } = {}) {
   const rows = startingRows.slice();
   const mutations = [];
   const reads = [];
@@ -40,9 +40,11 @@ function fixture(t, startingRows, { timeout = false, editReadback = {}, username
     if (url.pathname === "/v3/shorturls") {
       assert.equal(request.body, undefined);
       assert.equal(new Headers(request.headers).has("Content-Type"), false);
-      assert.deepEqual([...url.searchParams.keys()].sort(), ["groupId", "url", "vanityCode"]);
+      const vanity = url.searchParams.get("vanityCode");
+      assert.deepEqual([...url.searchParams.keys()].sort(), vanity ? ["groupId", "url", "vanityCode"] : ["groupId", "url"]);
       assert.equal(url.searchParams.get("groupId"), "3");
-      rows.push(record(url.searchParams.get("url"), url.searchParams.get("vanityCode")));
+      if (onCreate) onCreate(rows, url.searchParams.get("url"));
+      else rows.push(record(url.searchParams.get("url"), vanity || "AutoZ17"));
     } else {
       assert.equal(url.pathname, "/v1/links/update");
       assert.equal(url.searchParams.get("Domain"), "geni.us");
@@ -257,7 +259,8 @@ test("approved exact ASIN is created once; other inputs and legacy operation are
   assert.equal(parseHardware(await hardwareCall(worker, hardwareCreate, { asin: oldAsin }, conf)).status, "reuse_existing");
   assert.deepEqual(mutations.map(u => u.pathname), ["/v3/shorturls"]);
   assert.equal(mutations[0].searchParams.get("url"), amazon);
-  assert.equal(mutations[0].searchParams.get("vanityCode"), "pip9d0c8abd1d4d44a2f743");
+  assert.equal(mutations[0].searchParams.has("vanityCode"), false);
+  assert.equal(rows[1].ShortUrlCode, "AutoZ17");
   assert.equal(rows[0].ProductUrl, govee);
 });
 
@@ -300,7 +303,7 @@ test("failed write reports only HTTP status after inventory reconciliation", asy
   const conf = hardwareEnv();
   const result = await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
   assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /create returned HTTP 403; no matching short code/);
+  assert.match(result.content[0].text, /create returned HTTP 403; no exact product link/);
   assert.doesNotMatch(result.content[0].text, /Provider details/);
   assert.equal(reads.length, 2);
   await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
@@ -337,4 +340,34 @@ test("unrecognized upstream error code cannot expose a secret", async t => {
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /Validation: unrecognized or missing code/);
   assert.doesNotMatch(result.content[0].text, /UnrecognizedPrivateToken/);
+});
+
+test("preserves the prior vanity create claim after switching code generation", async t => {
+  const { mutations } = fixture(t, []);
+  const env = hardwareEnv();
+  const claim = {scope: "hardware-guide", account: "scratch", groupId: 3,
+    shortCode: "pip9d0c8abd1d4d44a2f743", prior: null, target: oldAsin};
+  const legacy = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(claim)))).toString("hex");
+  assert.equal((await env.GENIUSLINK_STAGING_APPROVAL_LEDGER.getByName("scratch").fetch(
+    "https://approval.internal/consume", { method: "POST", body: legacy })).status, 201);
+  const result = await hardwareCall(createWorker(createHardwareWriteOptions()), hardwareCreate, {asin: oldAsin}, env);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /consumed/);
+  assert.equal(mutations.length, 0);
+});
+
+test("refuses duplicate generated matches and never retries the POST", async t => {
+  const { mutations } = fixture(t, [], {onCreate: (rows, url) => rows.push(record(url, "One1"), record(url, "Two2"))});
+  const worker = createWorker(createHardwareWriteOptions()), conf = hardwareEnv();
+  const result = await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
+  assert.match(result.content[0].text, /Multiple links/);
+  assert.equal((await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf)).isError, true);
+  assert.equal(mutations.length, 1);
+});
+
+test("does not identify a retargeted pre-existing code as newly created", async t => {
+  const { mutations } = fixture(t, [record(govee, "Old1")], {onCreate: (rows, url) => Object.assign(rows[0], record(url, "Old1"))});
+  const result = await hardwareCall(createWorker(createHardwareWriteOptions()), hardwareCreate, {asin: oldAsin}, hardwareEnv());
+  assert.match(result.content[0].text, /pre-existing short code/);
+  assert.equal(mutations.length, 1);
 });

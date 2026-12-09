@@ -316,7 +316,7 @@ function routesTo(actual, expected) {
   }
 }
 
-async function apply(plan, env, account, original, verify = () => true, priorInventory = null) {
+async function apply(plan, env, account, original, verify = () => true, priorInventory = null, hardwareEdit = false) {
   const { action, groupId, shortCode, url } = plan;
   const generated = action === "create" && priorInventory !== null;
   let upstreamStatus = null, validation = null;
@@ -353,6 +353,13 @@ async function apply(plan, env, account, original, verify = () => true, priorInv
   }
   if (generated) {
     if (!await verify(row)) throw new Error("Write outcome unverified; do not retry the create");
+    return { status: "readback_verified", scope: "saved_configuration_and_affiliate_redirect", ...candidate(row) };
+  }
+  if (hardwareEdit) {
+    if (!row || !original || savedRows.some(saved => saved !== row && sameHardwareProduct(saved, url)) ||
+        await digest(editMetadata(row)) !== await digest(editMetadata(original)) || !await verify(row)) {
+      throw new Error("Edit outcome unverified; do not retry");
+    }
     return { status: "readback_verified", scope: "saved_configuration_and_affiliate_redirect", ...candidate(row) };
   }
   if (!row || row.groupId !== groupId || row.archived || row.productUrl !== url ||
@@ -405,10 +412,10 @@ export { origin as stagingOrigin };
 
 
 const asinPattern = /^[A-Z0-9]{10}$/;
-const managedCodePattern = /^pip[a-f0-9]{20}$/;
+const exactCodePattern = /^[A-Za-z0-9]{1,80}$/;
 const shaPattern = /^[a-f0-9]{64}$/;
 const asinField = { type: "string", pattern: asinPattern.source };
-const managedCodeField = { type: "string", pattern: managedCodePattern.source };
+const exactCodeField = { type: "string", pattern: exactCodePattern.source };
 const createHardware = "geniuslink_create_amazon_us_link";
 const editHardware = "geniuslink_edit_hardware_link";
 const hardwareTools = [
@@ -416,7 +423,7 @@ const hardwareTools = [
     inputSchema: schema({ asin: asinField }, ["asin"]),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false } },
   { name: editHardware, description: "Retarget a dedicated hardware-guide Simple link only when the exact old destination and state match the operator policy.",
-    inputSchema: schema({ shortCode: managedCodeField, expectedAsin: asinField, asin: asinField }, ["shortCode", "expectedAsin", "asin"]),
+    inputSchema: schema({ shortCode: exactCodeField, expectedAsin: asinField, asin: asinField }, ["shortCode", "expectedAsin", "asin"]),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false } }
 ];
 
@@ -443,7 +450,7 @@ function hardwarePolicy(env) {
       new Set(policy.createAsins).size !== policy.createAsins.length ||
       !Array.isArray(policy.edits) || policy.edits.length > 20 ||
       !policy.edits.every(edit => exactKeys(edit, ["shortCode", "fromAsin", "toAsin", "prior", "placement"]) &&
-        matches(edit.shortCode, managedCodePattern) && matches(edit.fromAsin, asinPattern) &&
+        matches(edit.shortCode, exactCodePattern) && matches(edit.fromAsin, asinPattern) &&
         matches(edit.toAsin, asinPattern) && edit.fromAsin !== edit.toAsin &&
         matches(edit.prior, shaPattern) && edit.placement === "hardware-guide-only") ||
       new Set(policy.edits.map(edit => edit.shortCode)).size !== policy.edits.length ||
@@ -455,14 +462,6 @@ function hardwarePolicy(env) {
 }
 
 function cleanHardwareUrl(asin) { return "https://www.amazon.com/dp/" + asin; }
-
-function safeHardwareRoute(row, url, groupId) {
-  return row && row.domain === "geni.us" && row.groupId === groupId &&
-    !row.archived && row.mode?.toLowerCase() === "simple" &&
-    row.hasOverride === false && row.affiliationDisabled === false &&
-    row.skipAffiliateRedirect === false && row.productUrl === url &&
-    routesTo(row.destinationUrl, url);
-}
 
 // The vendor's saved Amazon listing can have display parameters, and the
 // saved destination can be a Geniuslink proxy rather than a direct URL.
@@ -538,7 +537,7 @@ async function hardwareMutation(name, args, env) {
   const isCreate = name === createHardware;
   if (!exactKeys(args, isCreate ? ["asin"] : ["shortCode", "expectedAsin", "asin"]) ||
       !matches(args.asin, asinPattern) || (!isCreate &&
-        (!matches(args.shortCode, managedCodePattern) || !matches(args.expectedAsin, asinPattern)))) {
+        (!matches(args.shortCode, exactCodePattern) || !matches(args.expectedAsin, asinPattern)))) {
     throw new Error("Invalid exact hardware link request");
   }
   const policy = hardwarePolicy(env);
@@ -550,22 +549,27 @@ async function hardwareMutation(name, args, env) {
   const url = cleanHardwareUrl(args.asin);
   // Validate the generated URL against the existing retailer allowlist too.
   approvedUrl(url, env, { direct: true });
-  const tag = isCreate ? hardwareAffiliateTag(env) : null;
+  const tag = hardwareAffiliateTag(env);
   const rows = await inventory(env, account);
   const shortCode = isCreate ? null : args.shortCode;
   const original = isCreate ? null : findCode(rows, shortCode);
-  const duplicates = rows.filter(row => (isCreate ? sameHardwareProduct(row, url) : sameProduct(row, url)) &&
-    (isCreate || row.shortCode !== shortCode));
+  const duplicates = rows.filter(row => sameHardwareProduct(row, url) && (isCreate || row !== original));
   if (duplicates.length) {
+    if (!isCreate) throw new Error("Another link already targets the requested product; no edit");
     const existing = duplicates[0];
-    if (duplicates.length !== 1 || !(isCreate ? await verifyHardwareCreate(existing, url, groupId, tag) :
-        safeHardwareRoute(existing, url, groupId))) throw new Error("Existing destination needs manual verification; do not duplicate");
+    if (duplicates.length !== 1 || !await verifyHardwareCreate(existing, url, groupId, tag)) {
+      throw new Error("Existing destination needs manual verification; do not duplicate");
+    }
     return { status: "reuse_existing", ...candidate(existing) };
   }
-  if (!isCreate && safeHardwareRoute(original, url, groupId)) return { status: "already_current", ...candidate(original) };
-  if (!isCreate && (!safeHardwareRoute(original, cleanHardwareUrl(args.expectedAsin), groupId) ||
-      original.trackingCode || original.notes || original.applePreference || original.trackingPixels || original.postProcessing ||
-      await digest(original) !== grant.prior)) throw new Error("Existing link is not dedicated, not plain, or changed since approval");
+  if (!isCreate && await verifyHardwareCreate(original, url, groupId, tag)) {
+    return { status: "already_current", ...candidate(original) };
+  }
+  if (!isCreate && (!original || original.trackingCode || original.notes || original.applePreference ||
+      original.trackingPixels || original.postProcessing || await digest(original) !== grant.prior ||
+      !await verifyHardwareCreate(original, cleanHardwareUrl(args.expectedAsin), groupId, tag))) {
+    throw new Error("Existing link is not dedicated, not plain, or changed since approval");
+  }
 
   // Serialize both operations at the durable admission boundary; a conflicting
   // or uncertain attempt is reconciled by readback, not another vendor POST.
@@ -580,8 +584,7 @@ async function hardwareMutation(name, args, env) {
     throw new Error("Hardware operation consumed, expired, or unavailable; read back before retrying");
   }
   return apply({ action: isCreate ? "create" : "edit", groupId, shortCode, url }, env, account, original,
-    isCreate ? saved => verifyHardwareCreate(saved, url, groupId, tag) :
-      saved => safeHardwareRoute(saved, url, groupId), isCreate ? rows : null);
+    saved => verifyHardwareCreate(saved, url, groupId, tag), isCreate ? rows : null, !isCreate);
 }
 
 export function createHardwareWriteOptions() {

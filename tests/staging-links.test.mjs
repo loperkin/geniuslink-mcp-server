@@ -35,7 +35,9 @@ function fixture(t, startingRows, { timeout = false, editReadback = {}, username
       assert.ok(request.signal);
       redirects.push(url);
       if (onHead) return onHead(url);
-      return new Response(null, {status: 302, headers: {Location: amazon + "?tag=expected-20"}});
+      const target = rows.find(row => row.ShortUrlCode === url.pathname.split("/")[1])?.ProductUrl;
+      assert.ok(target);
+      return new Response(null, {status: 302, headers: {Location: target + "?tag=expected-20"}});
     }
     assert.equal(url.origin, "https://api.geni.us");
     assert.equal(request.redirect, "manual");
@@ -493,4 +495,32 @@ test("OAuth staging read backend verifies without a write option, ledger claim, 
   assert.equal((await hardwareCall(worker, hardwareCreate, {asin: hpAsin}, conf)).isError, true);
   assert.equal((await hardwareCall(createWorker(), verifyName, {asin: hpAsin}, conf)).isError, true);
   assert.deepEqual([mutations.length, redirects.length], [0, 1]);
+});
+
+test("generated hardware code can only be retargeted under its exact grant and unchanged saved settings", async t => {
+  const code="Sample1";
+  const existing=record(amazon,code);
+  const {mutations,rows,redirects}=fixture(t,[existing]);
+  // Exact server-normalized receipt of an owned, dedicated link; not derived from user input.
+  const snapshot={shortCode:code,domain:"geni.us",productUrl:amazon,destinationUrl:amazon,groupId:3,mode:"Simple",
+    hasOverride:false,trackingCode:null,affiliationDisabled:false,skipAffiliateRedirect:false,
+    notes:null,applePreference:null,trackingPixels:null,postProcessing:null,archived:false};
+  const prior=Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(snapshot)))).toString("hex");
+  const grant={shortCode:code,fromAsin:oldAsin,toAsin:newAsin,prior,placement:"hardware-guide-only"};
+  const edit={shortCode:code,expectedAsin:oldAsin,asin:newAsin};
+  const worker=createWorker(createHardwareWriteOptions());
+  const denied=await hardwareCall(worker,hardwareEdit,edit,hardwareEnv({createAsins:[],edits:[]}));
+  assert.equal(denied.isError,true);
+  assert.equal(mutations.length,0);
+  existing.Notes="externally modified";
+  const conf=hardwareEnv({createAsins:[],edits:[grant]});
+  assert.equal((await hardwareCall(worker,hardwareEdit,edit,conf)).isError,true);
+  assert.equal(mutations.length,0);
+  delete existing.Notes;
+  assert.equal(parseHardware(await hardwareCall(worker,hardwareEdit,edit,conf)).status,"readback_verified");
+  assert.equal(rows[0].ShortUrlCode,code);
+  assert.equal(rows[0].ProductUrl,nextUrl);
+  assert.equal(parseHardware(await hardwareCall(worker,hardwareEdit,edit,conf)).status,"already_current");
+  assert.deepEqual(mutations.map(item=>item.pathname),["/v1/links/update"]);
+  assert.equal(redirects.length,3);
 });

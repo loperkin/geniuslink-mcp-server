@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createAmazonCreateOnlyOptions, createStagingOptions } from "../staging-links.js";
+import { createHardwareWriteOptions, createStagingOptions } from "../staging-links.js";
 import { StagingApprovalLedger } from "../staging-approval-ledger.js";
 import { createWorker } from "../worker.js";
 
@@ -18,7 +18,7 @@ const choices = "geniuslink_prepare_choice_page";
 const create = { action: "create", url: amazon, groupId: 3 };
 const record = (url, code = "hwrU", extra = {}) => ({
   ProductUrl: url, DestinationUrl: url, ShortUrlCode: code, Domain: "geni.us", Tsid: 3,
-  AffiliationDisabled: false, HasOverride: false, LinkCreatorSetting: "Simple", ...extra
+  AffiliationDisabled: false, SkipAffiliateRedirect: false, HasOverride: false, LinkCreatorSetting: "Simple", ...extra
 });
 
 function fixture(t, startingRows, { timeout = false, editReadback = {}, username = "scratch" } = {}) {
@@ -212,34 +212,79 @@ test("an explicitly supplied retailer tag must survive saved-route readback", as
     /outcome unverified/);
 });
 
-test("create-only MCP routes only approved canonical Amazon US creates", async t => {
-  const { mutations, rows } = fixture(t, [record(govee, "live")]);
-  const options = createAmazonCreateOnlyOptions();
-  const worker = createWorker(options);
-  const name = "geniuslink_create_amazon_us_link";
-  const rpc = async (method, params, conf = env) => (await (await worker.fetch(new Request("https://example.com/mcp", {
-    method: "POST", headers: { Authorization: "Bearer local-test" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
-  }), conf)).json()).result;
-  const names = (await rpc("tools/list")).tools.map(item => item.name);
-  assert.ok(names.includes(name));
-  assert.ok(!names.includes(writes));
-  assert.equal(JSON.parse((await rpc("tools/call", { name: "geniuslink_api_status" })).content[0].text).mode, "staging-create-only");
-  const plan = await options.call(previews, create, env);
-  const args = { asin: "B0H6MDZC4R", groupId: 3, approval: plan.approval };
-  const conf = authorize(plan);
-  assert.equal((await rpc("tools/call", { name: writes, arguments: { ...create, action: "edit" } }, conf)).isError, true);
-  for (const invalid of [{ ...args, action: "edit" }, { ...args, url: govee },
-                         { ...args, asin: "https://www.amazon.com/dp/B0H6MDZC4R" },
-                         { ...args, asin: "B08L9NB7RD" }, { ...args, groupId: 4 }]) {
-    assert.equal((await rpc("tools/call", { name, arguments: invalid }, conf)).isError, true);
+const hardwareCreate = "geniuslink_create_amazon_us_link";
+const hardwareEdit = "geniuslink_edit_hardware_link";
+const oldAsin = "B0H6MDZC4R", newAsin = "B08L9NB7RD";
+const managed = "pip" + "c".repeat(20);
+const nextUrl = "https://www.amazon.com/dp/" + newAsin;
+
+function hardwareEnv(overrides = {}) {
+  const store = new Map();
+  const ledger = new StagingApprovalLedger({ storage: { kv: {
+    get: key => store.get(key), put: (key, value) => store.set(key, value)
+  }, transactionSync: operation => operation() } });
+  return { ...env, GENIUSLINK_HARDWARE_WRITE_POLICY: JSON.stringify({
+      version: 1, account: "scratch", groupId: 3,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      createAsins: [oldAsin, newAsin], edits: [], ...overrides
+    }),
+    GENIUSLINK_STAGING_APPROVAL_LEDGER: { getByName: () => ({
+      fetch: (url, options) => ledger.fetch(new Request(url, options))
+    }) }
+  };
+}
+const hardwareCall = async (worker, name, args, conf) => (await (await worker.fetch(new Request("https://example.com/mcp", {
+  method: "POST", headers: { Authorization: "Bearer local-test" },
+  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })
+}), conf)).json()).result;
+const parseHardware = result => JSON.parse(result.content[0].text);
+
+test("approved exact ASIN is created once; other inputs and legacy operation are refused", async t => {
+  const { mutations, rows } = fixture(t, [record(govee, "shared")], {timeout: true});
+  const worker = createWorker(createHardwareWriteOptions());
+  const conf = hardwareEnv();
+  assert.equal(parseHardware(await hardwareCall(worker, "geniuslink_api_status", {}, conf)).mode, "staging-hardware-create-edit");
+  for (const args of [{ asin: "B07JGPZ9J9" }, { asin: oldAsin, groupId: 4 }, { asin: oldAsin, url: govee }]) {
+    assert.equal((await hardwareCall(worker, hardwareCreate, args, conf)).isError, true);
   }
-  assert.equal((await rpc("tools/call", { name, arguments: args })).isError, true);
+  assert.equal((await hardwareCall(worker, writes, { ...create }, conf)).isError, true);
+  assert.equal((await hardwareCall(worker, hardwareCreate, { asin: oldAsin }, env)).isError, true);
   assert.equal(mutations.length, 0);
-  const first = await rpc("tools/call", { name, arguments: args }, conf);
-  assert.equal(JSON.parse(first.content[0].text).status, "readback_verified");
-  const second = await rpc("tools/call", { name, arguments: args }, conf);
-  assert.equal(JSON.parse(second.content[0].text).status, "reuse_existing");
-  assert.deepEqual(mutations.map(url => url.pathname), ["/v3/shorturls"]);
-  assert.equal(rows.find(row => row.ShortUrlCode === "live").ProductUrl, govee);
+  assert.equal(parseHardware(await hardwareCall(worker, hardwareCreate, { asin: oldAsin }, conf)).status, "readback_verified");
+  assert.equal(parseHardware(await hardwareCall(worker, hardwareCreate, { asin: oldAsin }, conf)).status, "reuse_existing");
+  assert.deepEqual(mutations.map(u => u.pathname), ["/v3/shorturls"]);
+  assert.equal(rows[0].ProductUrl, govee);
+});
+
+test("edits only a verified dedicated link from its exact prior state", async t => {
+  const { mutations, rows } = fixture(t, [record(amazon, managed), record(govee, "shared")]);
+  const checked = await createStagingOptions(false).call(previews,
+    { action: "edit", url: nextUrl, groupId: 3, shortCode: managed }, env);
+  const grant = { shortCode: managed, fromAsin: oldAsin, toAsin: newAsin, prior: checked.plan.prior, placement: "hardware-guide-only" };
+  const conf = hardwareEnv({ createAsins: [], edits: [grant] });
+  const worker = createWorker(createHardwareWriteOptions());
+  const edit = { shortCode: managed, expectedAsin: oldAsin, asin: newAsin };
+  for (const args of [{ ...edit, shortCode: "shared" }, { ...edit, expectedAsin: newAsin }, { ...edit, asin: "B07JGPZ9J9" }]) {
+    assert.equal((await hardwareCall(worker, hardwareEdit, args, conf)).isError, true);
+  }
+  assert.equal((await hardwareCall(worker, hardwareEdit, edit, hardwareEnv({ createAsins: [], edits: [{ ...grant, placement: "shared" }] }))).isError, true);
+  rows[0].Notes = "State changed";
+  assert.equal((await hardwareCall(worker, hardwareEdit, edit, conf)).isError, true);
+  assert.equal(mutations.length, 0);
+  delete rows[0].Notes;
+  assert.equal(parseHardware(await hardwareCall(worker, hardwareEdit, edit, conf)).status, "readback_verified");
+  assert.equal(parseHardware(await hardwareCall(worker, hardwareEdit, edit, conf)).status, "already_current");
+  assert.deepEqual(mutations.map(u => u.pathname), ["/v1/links/update"]);
+  assert.equal(rows[0].ProductUrl, nextUrl);
+  assert.equal(rows[1].ProductUrl, govee);
+});
+
+test("expired policy, wrong account, and ambiguous existing links never mutate", async t => {
+  const { mutations } = fixture(t, [record(amazon, "archived", {IsArchived: true})]);
+  const worker = createWorker(createHardwareWriteOptions()), args = { asin: oldAsin };
+  for (const conf of [hardwareEnv(), hardwareEnv({account: "wrong"}),
+                      hardwareEnv({expiresAt: new Date(Date.now() - 1000).toISOString()})]) {
+    assert.equal((await hardwareCall(worker, hardwareCreate, args, conf)).isError, true);
+  }
+  assert.equal(mutations.length, 0);
 });

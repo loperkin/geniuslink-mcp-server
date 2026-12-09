@@ -316,12 +316,14 @@ function routesTo(actual, expected) {
   }
 }
 
-async function apply(plan, env, account, original, verify = () => true, diagnoseCreate = false) {
+async function apply(plan, env, account, original, verify = () => true, priorInventory = null) {
   const { action, groupId, shortCode, url } = plan;
+  const generated = action === "create" && priorInventory !== null;
   let upstreamStatus = null, validation = null;
   try {
     if (action === "create") {
-      await api("/v3/shorturls", env, { method: "POST", diagnoseCreate, query: { url, groupId, vanityCode: shortCode } });
+      await api("/v3/shorturls", env, { method: "POST", diagnoseCreate: generated,
+        query: generated ? { url, groupId } : { url, groupId, vanityCode: shortCode } });
     } else {
       await api("/v1/links/update", env, {
         method: "POST", query: { ShortUrlCode: shortCode, Domain: "geni.us", Tsid: groupId, NewUrl: url }
@@ -332,10 +334,21 @@ async function apply(plan, env, account, original, verify = () => true, diagnose
     // Report only HTTP status and fixed validation labels after readback.
     if (error instanceof GeniuslinkHttpError) { upstreamStatus = error.status; validation = error.validation; }
   }
-  const row = findCode(await inventory(env, account), shortCode);
+  const savedRows = await inventory(env, account);
+  let row;
+  if (generated) {
+    const matches = savedRows.filter(saved => sameProduct(saved, url));
+    if (matches.length > 1) throw new Error("Multiple links match the exact product after create; do not retry");
+    row = matches[0];
+    if (row && (!/^[A-Za-z0-9]{1,80}$/.test(row.shortCode) ||
+        priorInventory.some(prior => prior.domain === row.domain && prior.shortCode === row.shortCode))) {
+      throw new Error("Write outcome unverified: product matched an ineligible or pre-existing short code; do not retry");
+    }
+  } else row = findCode(savedRows, shortCode);
   if (!row && upstreamStatus !== null) {
     throw new Error("Geniuslink " + action + " returned HTTP " + upstreamStatus +
-      "; no matching short code in inventory. Do not retry blindly" +
+      (generated ? "; no exact product link in inventory. Do not retry blindly" :
+        "; no matching short code in inventory. Do not retry blindly") +
       (validation ? ". Validation: " + validation : ""));
   }
   if (!row || row.groupId !== groupId || row.archived || row.productUrl !== url ||
@@ -464,8 +477,8 @@ async function hardwareMutation(name, args, env) {
   // Validate the generated URL against the existing retailer allowlist too.
   approvedUrl(url, env, { direct: true });
   const rows = await inventory(env, account);
-  const shortCode = isCreate ? "pip" + (await digest(["home-assistant-hardware", groupId, args.asin])).slice(0, 20) : args.shortCode;
-  const original = findCode(rows, shortCode);
+  const shortCode = isCreate ? null : args.shortCode;
+  const original = isCreate ? null : findCode(rows, shortCode);
   const duplicates = rows.filter(row => sameProduct(row, url) && (isCreate || row.shortCode !== shortCode));
   if (duplicates.length) {
     const usable = duplicates.filter(row => safeHardwareRoute(row, url, groupId));
@@ -473,7 +486,6 @@ async function hardwareMutation(name, args, env) {
     return { status: "reuse_existing", ...candidate(usable[0]) };
   }
   if (!isCreate && safeHardwareRoute(original, url, groupId)) return { status: "already_current", ...candidate(original) };
-  if (isCreate && original) throw new Error("Managed short code already exists; do not overwrite");
   if (!isCreate && (!safeHardwareRoute(original, cleanHardwareUrl(args.expectedAsin), groupId) ||
       original.trackingCode || original.notes || original.applePreference || original.trackingPixels || original.postProcessing ||
       await digest(original) !== grant.prior)) throw new Error("Existing link is not dedicated, not plain, or changed since approval");
@@ -481,7 +493,9 @@ async function hardwareMutation(name, args, env) {
   // Serialize both operations at the durable admission boundary; a conflicting
   // or uncertain attempt is reconciled by readback, not another vendor POST.
   if (Date.now() >= Date.parse(policy.expiresAt)) throw new Error("Hardware write policy expired");
-  const claimKey = await digest({ scope: "hardware-guide", account, groupId, shortCode,
+  // Preserve the old claim digest exactly so a vanity-code attempt cannot be replayed after upgrade.
+  const claimAlias = isCreate ? "pip" + (await digest(["home-assistant-hardware", groupId, args.asin])).slice(0, 20) : shortCode;
+  const claimKey = await digest({ scope: "hardware-guide", account, groupId, shortCode: claimAlias,
     prior: grant?.prior ?? null, target: isCreate ? args.asin : null });
   const claim = await env.GENIUSLINK_STAGING_APPROVAL_LEDGER.getByName(account)
     .fetch("https://approval.internal/consume", { method: "POST", body: claimKey });
@@ -489,7 +503,7 @@ async function hardwareMutation(name, args, env) {
     throw new Error("Hardware operation consumed, expired, or unavailable; read back before retrying");
   }
   return apply({ action: isCreate ? "create" : "edit", groupId, shortCode, url }, env, account, original,
-    saved => safeHardwareRoute(saved, url, groupId), isCreate);
+    saved => safeHardwareRoute(saved, url, groupId), isCreate ? rows : null);
 }
 
 export function createHardwareWriteOptions() {

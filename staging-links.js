@@ -275,7 +275,7 @@ async function apply(plan, env, account, original, verify = () => true) {
   let upstreamStatus = null;
   try {
     if (action === "create") {
-      await api("/v3/shorturls", env, { method: "POST", data: { url, groupId, vanityCode: shortCode } });
+      await api("/v3/shorturls", env, { method: "POST", query: { url, groupId, vanityCode: shortCode } });
     } else {
       await api("/v1/links/update", env, {
         method: "POST", query: { ShortUrlCode: shortCode, Domain: "geni.us", Tsid: groupId, NewUrl: url }

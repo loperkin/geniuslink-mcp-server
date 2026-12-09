@@ -38,9 +38,11 @@ function fixture(t, startingRows, { timeout = false, editReadback = {}, username
     mutations.push(url);
     if (writeStatus !== 200) return Response.json({errorMessage:"Provider details not for chat"}, {status:writeStatus});
     if (url.pathname === "/v3/shorturls") {
-      const body = JSON.parse(request.body);
-      assert.equal(body.groupId, 3);
-      rows.push(record(body.url, body.vanityCode));
+      assert.equal(request.body, undefined);
+      assert.equal(new Headers(request.headers).has("Content-Type"), false);
+      assert.deepEqual([...url.searchParams.keys()].sort(), ["groupId", "url", "vanityCode"]);
+      assert.equal(url.searchParams.get("groupId"), "3");
+      rows.push(record(url.searchParams.get("url"), url.searchParams.get("vanityCode")));
     } else {
       assert.equal(url.pathname, "/v1/links/update");
       assert.equal(url.searchParams.get("Domain"), "geni.us");
@@ -254,6 +256,8 @@ test("approved exact ASIN is created once; other inputs and legacy operation are
   assert.equal(parseHardware(await hardwareCall(worker, hardwareCreate, { asin: oldAsin }, conf)).status, "readback_verified");
   assert.equal(parseHardware(await hardwareCall(worker, hardwareCreate, { asin: oldAsin }, conf)).status, "reuse_existing");
   assert.deepEqual(mutations.map(u => u.pathname), ["/v3/shorturls"]);
+  assert.equal(mutations[0].searchParams.get("url"), amazon);
+  assert.equal(mutations[0].searchParams.get("vanityCode"), "pip9d0c8abd1d4d44a2f743");
   assert.equal(rows[0].ProductUrl, govee);
 });
 

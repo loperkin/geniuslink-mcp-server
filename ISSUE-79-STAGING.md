@@ -119,3 +119,25 @@ website and YouTube changes separately and preserve the existing short link.
 
 [Choice Pages feature](https://geniuslink.com/features/choice-pages/) ·
 [Geniuslink billing and click thresholds](https://intercom.geni.us/en/articles/1821917-pricing-faq)
+
+## Create-only path for the hardware guide
+
+The optional staging write OAuth scope now exposes only
+`geniuslink_create_amazon_us_link`, not the legacy create/edit tool. It takes
+one exact ten-character ASIN, a group ID, and the approval digest from a
+Simple-link preview for the canonical `https://www.amazon.com/dp/<ASIN>`.
+The caller cannot supply a URL, redirect, tag, edit action, or existing code.
+Use the existing affiliate configuration; the Amazon catalog and tag are
+verified separately before a link is added to any public guide.
+
+Production and staging without the write scope or flag remain read-only.
+This change does not provide isolated vendor credentials or change their
+privileges. A staging pilot still needs the documented isolated account and
+group, the existing owner-only OAuth flow, a one-use operator approval and
+expiry, and separate exact deployment review. Do not put the live account ID
+in the scratch binding or try a negative write against an existing link.
+After an approved pilot, reconcile an ambiguous response by inventory
+readback, not a second write. Roll back by disabling the write flag and
+verifying the write tool is no longer listed; retain the prior Worker version.
+No recurring authorization, vendor purchase, or website release follows
+from installing this candidate.

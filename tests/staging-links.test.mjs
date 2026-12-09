@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createHardwareWriteOptions, createStagingOptions } from "../staging-links.js";
+import { createHardwareWriteOptions, createHardwareVerificationOptions, createStagingOptions } from "../staging-links.js";
 import { StagingApprovalLedger } from "../staging-approval-ledger.js";
 import { createWorker } from "../worker.js";
 
@@ -470,4 +470,25 @@ test("an unverified post-write redirect cannot be retried or reused", async t =>
   assert.match((await hpRequest(conf)).content[0].text, /do not duplicate/);
   assert.equal(mutations.length, 1);
   assert.equal(redirects.length, 2);
+});
+
+test("OAuth staging read backend verifies without a write option, ledger claim, or mutation", async t => {
+  const {mutations, redirects} = fixture(t, [hpRecord()], {
+    onHead: () => hop(hpUrl + "?tag=expected-20")
+  });
+  const verifyName = "geniuslink_verify_amazon_us_hardware_link";
+  const options = createHardwareVerificationOptions();
+  const worker = createWorker(options);
+  const conf = {...env, GENIUSLINK_HARDWARE_VERIFY_ACCOUNT: "scratch",
+    GENIUSLINK_HARDWARE_VERIFY_GROUP: "449810", GENIUSLINK_HARDWARE_AMAZON_US_TAG: "expected-20"};
+  assert.ok(options.tools.every(tool => tool.annotations.readOnlyHint));
+  assert.ok(!options.tools.some(tool => tool.name === hardwareCreate));
+  const result = await hardwareCall(worker, verifyName, {asin: hpAsin}, conf);
+  assert.equal(parseHardware(result).status, "verified_existing");
+  assert.equal((await hardwareCall(worker, verifyName, {asin: oldAsin}, conf)).isError, true);
+  assert.equal((await hardwareCall(worker, verifyName, {asin: hpAsin, url: govee}, conf)).isError, true);
+  assert.equal((await hardwareCall(worker, verifyName, {asin: hpAsin}, {...conf, GENIUSLINK_HARDWARE_VERIFY_GROUP: "3"})).isError, true);
+  assert.equal((await hardwareCall(worker, hardwareCreate, {asin: hpAsin}, conf)).isError, true);
+  assert.equal((await hardwareCall(createWorker(), verifyName, {asin: hpAsin}, conf)).isError, true);
+  assert.deepEqual([mutations.length, redirects.length], [0, 1]);
 });

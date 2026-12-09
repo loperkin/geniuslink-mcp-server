@@ -597,3 +597,30 @@ export function createHardwareWriteOptions() {
     }
   };
 }
+
+export function createHardwareVerificationOptions() {
+  const read = createStagingOptions(false);
+  const name = "geniuslink_verify_amazon_us_hardware_link";
+  return {
+    tools: [...read.tools, {
+      name, description: "Read and verify an existing Amazon US hardware link without creating or editing it.",
+      inputSchema: schema({asin: asinField}, ["asin"]), annotations: {readOnlyHint: true}
+    }],
+    async call(operation, args, env) {
+      if (operation !== name) return read.call(operation, args, env);
+      if (!exactKeys(args, ["asin"]) || !matches(args.asin, asinPattern)) throw new Error("Invalid exact hardware link request");
+      const account = env.GENIUSLINK_HARDWARE_VERIFY_ACCOUNT;
+      const group = env.GENIUSLINK_HARDWARE_VERIFY_GROUP;
+      const groupId = Number(group);
+      if (!matches(account, /^[A-Za-z0-9_-]{1,80}$/) || !matches(group, /^[1-9][0-9]{0,14}$/) ||
+          !Number.isSafeInteger(groupId)) throw new Error("Hardware readback account or group not configured");
+      const tag = hardwareAffiliateTag(env);
+      const url = approvedUrl(cleanHardwareUrl(args.asin), env, {direct: true});
+      const matching = (await inventory(env, account)).filter(row => sameHardwareProduct(row, url));
+      if (matching.length !== 1 || !await verifyHardwareCreate(matching[0], url, groupId, tag)) {
+        throw new Error("No unique verified existing hardware link");
+      }
+      return {status: "verified_existing", ...candidate(matching[0])};
+    }
+  };
+}

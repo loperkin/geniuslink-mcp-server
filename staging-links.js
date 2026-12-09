@@ -316,12 +316,22 @@ function routesTo(actual, expected) {
   }
 }
 
-async function apply(plan, env, account, original, verify = () => true, diagnoseCreate = false) {
+function hardwareEditMetadata(row) {
+  const metadata = editMetadata(row);
+  // Live Geniuslink changes an absent Notes field to "" after a retarget.
+  // Treat only those two no-note representations as equivalent on readback.
+  // The pre-write exact approved state hash is intentionally unchanged.
+  return {...metadata, notes: metadata.notes === "" ? null : metadata.notes};
+}
+
+async function apply(plan, env, account, original, verify = () => true, priorInventory = null, hardwareEdit = false) {
   const { action, groupId, shortCode, url } = plan;
+  const generated = action === "create" && priorInventory !== null;
   let upstreamStatus = null, validation = null;
   try {
     if (action === "create") {
-      await api("/v3/shorturls", env, { method: "POST", diagnoseCreate, query: { url, groupId, vanityCode: shortCode } });
+      await api("/v3/shorturls", env, { method: "POST", diagnoseCreate: generated,
+        query: generated ? { url, groupId } : { url, groupId, vanityCode: shortCode } });
     } else {
       await api("/v1/links/update", env, {
         method: "POST", query: { ShortUrlCode: shortCode, Domain: "geni.us", Tsid: groupId, NewUrl: url }
@@ -332,11 +342,33 @@ async function apply(plan, env, account, original, verify = () => true, diagnose
     // Report only HTTP status and fixed validation labels after readback.
     if (error instanceof GeniuslinkHttpError) { upstreamStatus = error.status; validation = error.validation; }
   }
-  const row = findCode(await inventory(env, account), shortCode);
+  const savedRows = await inventory(env, account);
+  let row;
+  if (generated) {
+    const matches = savedRows.filter(saved => sameHardwareProduct(saved, url));
+    if (matches.length > 1) throw new Error("Multiple links match the exact product after create; do not retry");
+    row = matches[0];
+    if (row && (!/^[A-Za-z0-9]{1,80}$/.test(row.shortCode) ||
+        priorInventory.some(prior => prior.domain === row.domain && prior.shortCode === row.shortCode))) {
+      throw new Error("Write outcome unverified: product matched an ineligible or pre-existing short code; do not retry");
+    }
+  } else row = findCode(savedRows, shortCode);
   if (!row && upstreamStatus !== null) {
     throw new Error("Geniuslink " + action + " returned HTTP " + upstreamStatus +
-      "; no matching short code in inventory. Do not retry blindly" +
+      (generated ? "; no exact product link in inventory. Do not retry blindly" :
+        "; no matching short code in inventory. Do not retry blindly") +
       (validation ? ". Validation: " + validation : ""));
+  }
+  if (generated) {
+    if (!await verify(row)) throw new Error("Write outcome unverified; do not retry the create");
+    return { status: "readback_verified", scope: "saved_configuration_and_affiliate_redirect", ...candidate(row) };
+  }
+  if (hardwareEdit) {
+    if (!row || !original || savedRows.some(saved => saved !== row && sameHardwareProduct(saved, url)) ||
+        await digest(hardwareEditMetadata(row)) !== await digest(hardwareEditMetadata(original)) || !await verify(row)) {
+      throw new Error("Edit outcome unverified; do not retry");
+    }
+    return { status: "readback_verified", scope: "saved_configuration_and_affiliate_redirect", ...candidate(row) };
   }
   if (!row || row.groupId !== groupId || row.archived || row.productUrl !== url ||
       row.mode?.toLowerCase() !== "simple" || row.hasOverride !== false ||
@@ -388,10 +420,10 @@ export { origin as stagingOrigin };
 
 
 const asinPattern = /^[A-Z0-9]{10}$/;
-const managedCodePattern = /^pip[a-f0-9]{20}$/;
+const exactCodePattern = /^[A-Za-z0-9]{1,80}$/;
 const shaPattern = /^[a-f0-9]{64}$/;
 const asinField = { type: "string", pattern: asinPattern.source };
-const managedCodeField = { type: "string", pattern: managedCodePattern.source };
+const exactCodeField = { type: "string", pattern: exactCodePattern.source };
 const createHardware = "geniuslink_create_amazon_us_link";
 const editHardware = "geniuslink_edit_hardware_link";
 const hardwareTools = [
@@ -399,7 +431,7 @@ const hardwareTools = [
     inputSchema: schema({ asin: asinField }, ["asin"]),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false } },
   { name: editHardware, description: "Retarget a dedicated hardware-guide Simple link only when the exact old destination and state match the operator policy.",
-    inputSchema: schema({ shortCode: managedCodeField, expectedAsin: asinField, asin: asinField }, ["shortCode", "expectedAsin", "asin"]),
+    inputSchema: schema({ shortCode: exactCodeField, expectedAsin: asinField, asin: asinField }, ["shortCode", "expectedAsin", "asin"]),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false } }
 ];
 
@@ -426,7 +458,7 @@ function hardwarePolicy(env) {
       new Set(policy.createAsins).size !== policy.createAsins.length ||
       !Array.isArray(policy.edits) || policy.edits.length > 20 ||
       !policy.edits.every(edit => exactKeys(edit, ["shortCode", "fromAsin", "toAsin", "prior", "placement"]) &&
-        matches(edit.shortCode, managedCodePattern) && matches(edit.fromAsin, asinPattern) &&
+        matches(edit.shortCode, exactCodePattern) && matches(edit.fromAsin, asinPattern) &&
         matches(edit.toAsin, asinPattern) && edit.fromAsin !== edit.toAsin &&
         matches(edit.prior, shaPattern) && edit.placement === "hardware-guide-only") ||
       new Set(policy.edits.map(edit => edit.shortCode)).size !== policy.edits.length ||
@@ -439,19 +471,81 @@ function hardwarePolicy(env) {
 
 function cleanHardwareUrl(asin) { return "https://www.amazon.com/dp/" + asin; }
 
-function safeHardwareRoute(row, url, groupId) {
-  return row && row.domain === "geni.us" && row.groupId === groupId &&
-    !row.archived && row.mode?.toLowerCase() === "simple" &&
-    row.hasOverride === false && row.affiliationDisabled === false &&
-    row.skipAffiliateRedirect === false && row.productUrl === url &&
-    routesTo(row.destinationUrl, url);
+// The vendor's saved Amazon listing can have display parameters, and the
+// saved destination can be a Geniuslink proxy rather than a direct URL.
+const productParams = new Set(["linkCode", "th", "psc", "language"]);
+function secureUrl(value) {
+  if (typeof value !== "string" || value.length > 2000 || !/^https:\/\//.test(value) ||
+      /[\\\x00-\x20\x7f]/.test(value)) return null;
+  try {
+    const u = new URL(value);
+    return u.username || u.password || u.port || value.includes("#") ? null : u;
+  } catch { return null; }
+}
+
+function amazonProduct(value, expected, redirect = false) {
+  const u = secureUrl(value);
+  const path = new URL(expected).pathname;
+  return u && ["www.amazon.com", "amazon.com"].includes(u.hostname) &&
+    (u.pathname === path || (redirect && (u.pathname === path + "/" ||
+      (u.pathname.startsWith(path + "/ref=") && /^[A-Za-z0-9_-]+$/.test(u.pathname.slice(path.length + 5))))))
+    ? u : null;
+}
+
+function uniqueAllowed(params, allowed) {
+  const keys = [...params.keys()];
+  return new Set(keys).size === keys.length && keys.every(key => allowed.has(key));
+}
+
+function hardwareProxy(value) {
+  const u = secureUrl(value);
+  if (!u || u.hostname !== "geni.us" || u.pathname !== "/Proxy.ashx" ||
+      [...u.searchParams.keys()].length !== 2 ||
+      !uniqueAllowed(u.searchParams, new Set(["TSID", "GR_URL"]))) return null;
+  const tsid = u.searchParams.get("TSID"), destination = u.searchParams.get("GR_URL");
+  return tsid && destination ? { tsid, destination } : null;
+}
+
+function sameHardwareProduct(row, url) {
+  const proxy = hardwareProxy(row.destinationUrl);
+  return sameProduct(row, url) || Boolean(proxy && amazonProduct(proxy.destination, url));
+}
+
+function hardwareAffiliateTag(env) {
+  const tag = env.GENIUSLINK_HARDWARE_AMAZON_US_TAG;
+  if (!matches(tag, /^[A-Za-z0-9-]{1,64}-20$/)) throw new Error("Expected Amazon US affiliate tag is not configured");
+  return tag;
+}
+
+async function verifyHardwareCreate(row, url, groupId, tag, failure = () => false) {
+  if (!row || row.domain !== "geni.us" || !matches(row.shortCode, /^[A-Za-z0-9]{1,80}$/) ||
+      row.groupId !== groupId || row.archived || row.mode?.toLowerCase() !== "simple" ||
+      row.hasOverride !== false || ![false, null].includes(row.affiliationDisabled) ||
+      row.skipAffiliateRedirect !== false) return failure("saved link settings mismatch");
+  const product = amazonProduct(row.productUrl, url);
+  const proxy = hardwareProxy(row.destinationUrl);
+  if (!product || !uniqueAllowed(product.searchParams, productParams) ||
+      (row.destinationUrl !== url && (!proxy || proxy.tsid !== String(groupId) ||
+        proxy.destination !== url))) return failure("saved target mismatch");
+  // Use Geniuslink's documented country preview, independent of Worker egress.
+  // Do not follow redirects, forward API credentials, or expose Location.
+  try {
+    const response = await fetch(new URL("/" + row.shortCode + "/iso2/us", "https://geni.us"), {
+      method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(6000)
+    });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return failure("public short link did not redirect (HTTP " + response.status + ")");
+    const target = amazonProduct(response.headers.get("Location"), url, true);
+    if (!target) return failure("redirect is not the exact Amazon US listing");
+    const tags = target.searchParams.getAll("tag");
+    return tags.length === 1 && tags[0] === tag ? true : failure("expected affiliate tag was not confirmed");
+  } catch { return failure("public redirect lookup failed"); }
 }
 
 async function hardwareMutation(name, args, env) {
   const isCreate = name === createHardware;
   if (!exactKeys(args, isCreate ? ["asin"] : ["shortCode", "expectedAsin", "asin"]) ||
       !matches(args.asin, asinPattern) || (!isCreate &&
-        (!matches(args.shortCode, managedCodePattern) || !matches(args.expectedAsin, asinPattern)))) {
+        (!matches(args.shortCode, exactCodePattern) || !matches(args.expectedAsin, asinPattern)))) {
     throw new Error("Invalid exact hardware link request");
   }
   const policy = hardwarePolicy(env);
@@ -463,25 +557,34 @@ async function hardwareMutation(name, args, env) {
   const url = cleanHardwareUrl(args.asin);
   // Validate the generated URL against the existing retailer allowlist too.
   approvedUrl(url, env, { direct: true });
+  const tag = hardwareAffiliateTag(env);
   const rows = await inventory(env, account);
-  const shortCode = isCreate ? "pip" + (await digest(["home-assistant-hardware", groupId, args.asin])).slice(0, 20) : args.shortCode;
-  const original = findCode(rows, shortCode);
-  const duplicates = rows.filter(row => sameProduct(row, url) && (isCreate || row.shortCode !== shortCode));
+  const shortCode = isCreate ? null : args.shortCode;
+  const original = isCreate ? null : findCode(rows, shortCode);
+  const duplicates = rows.filter(row => sameHardwareProduct(row, url) && (isCreate || row !== original));
   if (duplicates.length) {
-    const usable = duplicates.filter(row => safeHardwareRoute(row, url, groupId));
-    if (duplicates.length !== 1 || usable.length !== 1) throw new Error("Existing destination needs manual verification; do not duplicate");
-    return { status: "reuse_existing", ...candidate(usable[0]) };
+    if (!isCreate) throw new Error("Another link already targets the requested product; no edit");
+    const existing = duplicates[0];
+    if (duplicates.length !== 1 || !await verifyHardwareCreate(existing, url, groupId, tag)) {
+      throw new Error("Existing destination needs manual verification; do not duplicate");
+    }
+    return { status: "reuse_existing", ...candidate(existing) };
   }
-  if (!isCreate && safeHardwareRoute(original, url, groupId)) return { status: "already_current", ...candidate(original) };
-  if (isCreate && original) throw new Error("Managed short code already exists; do not overwrite");
-  if (!isCreate && (!safeHardwareRoute(original, cleanHardwareUrl(args.expectedAsin), groupId) ||
-      original.trackingCode || original.notes || original.applePreference || original.trackingPixels || original.postProcessing ||
-      await digest(original) !== grant.prior)) throw new Error("Existing link is not dedicated, not plain, or changed since approval");
+  if (!isCreate && await verifyHardwareCreate(original, url, groupId, tag)) {
+    return { status: "already_current", ...candidate(original) };
+  }
+  if (!isCreate && (!original || original.trackingCode || original.notes || original.applePreference ||
+      original.trackingPixels || original.postProcessing || await digest(original) !== grant.prior ||
+      !await verifyHardwareCreate(original, cleanHardwareUrl(args.expectedAsin), groupId, tag))) {
+    throw new Error("Existing link is not dedicated, not plain, or changed since approval");
+  }
 
   // Serialize both operations at the durable admission boundary; a conflicting
   // or uncertain attempt is reconciled by readback, not another vendor POST.
   if (Date.now() >= Date.parse(policy.expiresAt)) throw new Error("Hardware write policy expired");
-  const claimKey = await digest({ scope: "hardware-guide", account, groupId, shortCode,
+  // Preserve the old claim digest exactly so a vanity-code attempt cannot be replayed after upgrade.
+  const claimAlias = isCreate ? "pip" + (await digest(["home-assistant-hardware", groupId, args.asin])).slice(0, 20) : shortCode;
+  const claimKey = await digest({ scope: "hardware-guide", account, groupId, shortCode: claimAlias,
     prior: grant?.prior ?? null, target: isCreate ? args.asin : null });
   const claim = await env.GENIUSLINK_STAGING_APPROVAL_LEDGER.getByName(account)
     .fetch("https://approval.internal/consume", { method: "POST", body: claimKey });
@@ -489,7 +592,7 @@ async function hardwareMutation(name, args, env) {
     throw new Error("Hardware operation consumed, expired, or unavailable; read back before retrying");
   }
   return apply({ action: isCreate ? "create" : "edit", groupId, shortCode, url }, env, account, original,
-    saved => safeHardwareRoute(saved, url, groupId), isCreate);
+    saved => verifyHardwareCreate(saved, url, groupId, tag), isCreate ? rows : null, !isCreate);
 }
 
 export function createHardwareWriteOptions() {
@@ -504,6 +607,35 @@ export function createHardwareWriteOptions() {
       if (read.tools.some(tool => tool.name === name)) return read.call(name, args, env);
       if (!hardwareTools.some(tool => tool.name === name)) throw new Error("Unsupported hardware operation");
       return hardwareMutation(name, args, env);
+    }
+  };
+}
+
+export function createHardwareVerificationOptions() {
+  const read = createStagingOptions(false);
+  const name = "geniuslink_verify_amazon_us_hardware_link";
+  return {
+    tools: [...read.tools, {
+      name, description: "Read and verify an existing Amazon US hardware link without creating or editing it.",
+      inputSchema: schema({asin: asinField}, ["asin"]), annotations: {readOnlyHint: true}
+    }],
+    async call(operation, args, env) {
+      if (operation !== name) return read.call(operation, args, env);
+      if (!exactKeys(args, ["asin"]) || !matches(args.asin, asinPattern)) throw new Error("Invalid exact hardware link request");
+      const account = env.GENIUSLINK_HARDWARE_VERIFY_ACCOUNT;
+      const group = env.GENIUSLINK_HARDWARE_VERIFY_GROUP;
+      const groupId = Number(group);
+      if (!matches(account, /^[A-Za-z0-9_-]{1,80}$/) || !matches(group, /^[1-9][0-9]{0,14}$/) ||
+          !Number.isSafeInteger(groupId)) throw new Error("Hardware readback account or group not configured");
+      const tag = hardwareAffiliateTag(env);
+      const url = approvedUrl(cleanHardwareUrl(args.asin), env, {direct: true});
+      const matching = (await inventory(env, account)).filter(row => sameHardwareProduct(row, url));
+      if (matching.length !== 1) throw new Error("No unique exact product in inventory");
+      let reason;
+      if (!await verifyHardwareCreate(matching[0], url, groupId, tag, value => {reason = value; return false;})) {
+        throw new Error("Existing link not verified: " + reason);
+      }
+      return {status: "verified_existing", ...candidate(matching[0])};
     }
   };
 }

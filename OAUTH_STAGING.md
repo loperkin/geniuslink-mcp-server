@@ -42,3 +42,9 @@ Never paste secrets into chat, commit them, or place them in plaintext Wrangler 
 - Confirm access from any other GitHub account is denied.
 
 Do **not** change the production Wrangler entry point until staging OAuth login and MCP calls are verified.
+
+### Read-only hardware verification rollout
+
+Keep `GENIUSLINK_STAGING_WRITE_ENABLED` set to `false` and omit hardware write grants. For live readback only, configure `GENIUSLINK_HARDWARE_VERIFY_ACCOUNT` and `GENIUSLINK_HARDWARE_VERIFY_GROUP` for the approved account and group plus `GENIUSLINK_HARDWARE_AMAZON_US_TAG` for the exact expected US tag. Pass only the exact ASIN to the authenticated staging tool `geniuslink_verify_amazon_us_hardware_link`. It reads inventory and makes one public redirect check, never a ledger claim or a vendor mutation. Confirm that the staging tool list contains no create or edit tools, and leave the production Worker unchanged.
+
+Use [Geniuslink’s country-specific preview](https://intercom.geni.us/en/articles/1065237-geniuslink-intro-guide-for-amazon-associates) (fixed `/iso2/us`) to check US routing irrespective of the Worker’s location. This is a test URL only; publish the original short link without the suffix.

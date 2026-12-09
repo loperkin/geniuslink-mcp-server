@@ -28,6 +28,8 @@ function fixture(t, startingRows, { timeout = false, editReadback = {}, username
   t.mock.method(globalThis, "fetch", async (url, request) => {
     if (request.method === "HEAD") {
       assert.equal(url.origin, "https://geni.us");
+      assert.match(url.pathname, /^\/[A-Za-z0-9]{1,80}\/iso2\/us$/);
+      assert.equal(url.search, "");
       assert.equal(request.redirect, "manual");
       assert.equal(request.headers, undefined);
       assert.ok(request.signal);

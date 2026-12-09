@@ -520,9 +520,10 @@ async function verifyHardwareCreate(row, url, groupId, tag, failure = () => fals
   if (!product || !uniqueAllowed(product.searchParams, productParams) ||
       (row.destinationUrl !== url && (!proxy || proxy.tsid !== String(groupId) ||
         proxy.destination !== url))) return failure("saved target mismatch");
+  // Use Geniuslink's documented country preview, independent of Worker egress.
   // Do not follow redirects, forward API credentials, or expose Location.
   try {
-    const response = await fetch(new URL("/" + row.shortCode, "https://geni.us"), {
+    const response = await fetch(new URL("/" + row.shortCode + "/iso2/us", "https://geni.us"), {
       method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(6000)
     });
     if (![301, 302, 303, 307, 308].includes(response.status)) return failure("public short link did not redirect (HTTP " + response.status + ")");

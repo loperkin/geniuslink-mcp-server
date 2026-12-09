@@ -90,6 +90,13 @@ async function digest(value) {
   return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
+class GeniuslinkHttpError extends Error {
+  constructor(status) {
+    super("Geniuslink API returned HTTP " + status);
+    this.status = status;
+  }
+}
+
 async function api(path, env, options = {}) {
   const { method = "GET", data, query, fetcher = fetch } = options;
   if (!env.GENIUSLINK_API_KEY || !env.GENIUSLINK_API_SECRET) throw new Error("Geniuslink credentials unavailable");
@@ -104,7 +111,7 @@ async function api(path, env, options = {}) {
     method, headers, redirect: "manual", signal: AbortSignal.timeout(15000),
     body: data ? JSON.stringify(data) : undefined
   });
-  if (!response.ok) throw new Error("Geniuslink API returned HTTP " + response.status);
+  if (!response.ok) throw new GeniuslinkHttpError(response.status);
   if (Number(response.headers.get("content-length") || 0) > 1048576) throw new Error("Geniuslink response too large");
   const raw = await response.text();
   if (raw.length > 1048576) throw new Error("Geniuslink response too large");
@@ -265,6 +272,7 @@ function routesTo(actual, expected) {
 
 async function apply(plan, env, account, original, verify = () => true) {
   const { action, groupId, shortCode, url } = plan;
+  let upstreamStatus = null;
   try {
     if (action === "create") {
       await api("/v3/shorturls", env, { method: "POST", data: { url, groupId, vanityCode: shortCode } });
@@ -273,11 +281,16 @@ async function apply(plan, env, account, original, verify = () => true) {
         method: "POST", query: { ShortUrlCode: shortCode, Domain: "geni.us", Tsid: groupId, NewUrl: url }
       });
     }
-  } catch {
-    // A timeout or conflict may be the response from a successful or concurrent
-    // write. A readback is safe, whereas a second mutation could overwrite it.
+  } catch (error) {
+    // A timeout or conflict may follow a successful write. Reconcile once;
+    // retain only the HTTP status, never the provider response body.
+    if (error instanceof GeniuslinkHttpError) upstreamStatus = error.status;
   }
   const row = findCode(await inventory(env, account), shortCode);
+  if (!row && upstreamStatus !== null) {
+    throw new Error("Geniuslink " + action + " returned HTTP " + upstreamStatus +
+      "; no matching short code in inventory. Do not retry blindly");
+  }
   if (!row || row.groupId !== groupId || row.archived || row.productUrl !== url ||
       row.mode?.toLowerCase() !== "simple" || row.hasOverride !== false ||
       !routesTo(row.destinationUrl, url) || !verify(row) ||

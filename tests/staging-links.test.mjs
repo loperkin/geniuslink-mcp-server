@@ -21,7 +21,7 @@ const record = (url, code = "hwrU", extra = {}) => ({
   AffiliationDisabled: false, SkipAffiliateRedirect: false, HasOverride: false, LinkCreatorSetting: "Simple", ...extra
 });
 
-function fixture(t, startingRows, { timeout = false, editReadback = {}, username = "scratch", writeStatus = 200 } = {}) {
+function fixture(t, startingRows, { timeout = false, editReadback = {}, username = "scratch", writeStatus = 200, writeFailure = {errorMessage:"Provider details not for chat"} } = {}) {
   const rows = startingRows.slice();
   const mutations = [];
   const reads = [];
@@ -36,7 +36,7 @@ function fixture(t, startingRows, { timeout = false, editReadback = {}, username
     }
     assert.equal(request.method, "POST");
     mutations.push(url);
-    if (writeStatus !== 200) return Response.json({errorMessage:"Provider details not for chat"}, {status:writeStatus});
+    if (writeStatus !== 200) return Response.json(writeFailure, {status:writeStatus});
     if (url.pathname === "/v3/shorturls") {
       assert.equal(request.body, undefined);
       assert.equal(new Headers(request.headers).has("Content-Type"), false);
@@ -305,4 +305,36 @@ test("failed write reports only HTTP status after inventory reconciliation", asy
   assert.equal(reads.length, 2);
   await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
   assert.equal(mutations.length, 1);
+});
+
+test("staged 400 reports only known validation codes and fields after readback", async t => {
+  const { mutations, reads } = fixture(t, [], {writeStatus: 400, writeFailure: {ResponseStatus: {
+    ErrorCode: "ValidationException", Message: "private-secret", StackTrace: "internal details", Errors: [
+      {FieldName: "VanityCode", ErrorCode: "MaximumLength", Message: "private-secret"},
+      {FieldName: "private-secret", ErrorCode: "private-secret"}
+    ]}}});
+  const worker = createWorker(createHardwareWriteOptions()), conf = hardwareEnv();
+  const result = await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /HTTP 400/);
+  assert.match(result.content[0].text, /Validation: MaximumLength, ValidationException; fields: vanityCode/);
+  assert.doesNotMatch(result.content[0].text, /private-secret|internal details/);
+  assert.equal(reads.length, 2);
+  await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
+  assert.equal(mutations.length, 1);
+});
+
+test("oversize validation payload is not surfaced", async t => {
+  fixture(t, [], {writeStatus: 400, writeFailure: {ErrorCode: "ValidationException", Message: "x".repeat(9000)}});
+  const result = await hardwareCall(createWorker(createHardwareWriteOptions()), hardwareCreate, {asin: oldAsin}, hardwareEnv());
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Validation: unavailable/);
+});
+
+test("unrecognized upstream error code cannot expose a secret", async t => {
+  fixture(t, [], {writeStatus: 400, writeFailure: {errorCode: "UnrecognizedPrivateToken"}});
+  const result = await hardwareCall(createWorker(createHardwareWriteOptions()), hardwareCreate, {asin: oldAsin}, hardwareEnv());
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /Validation: unrecognized or missing code/);
+  assert.doesNotMatch(result.content[0].text, /UnrecognizedPrivateToken/);
 });

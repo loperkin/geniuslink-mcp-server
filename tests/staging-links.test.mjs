@@ -500,7 +500,7 @@ test("OAuth staging read backend verifies without a write option, ledger claim, 
 test("generated hardware code can only be retargeted under its exact grant and unchanged saved settings", async t => {
   const code="Sample1";
   const existing=record(amazon,code);
-  const {mutations,rows,redirects}=fixture(t,[existing]);
+  const {mutations,rows,redirects}=fixture(t,[existing],{editReadback:{Notes:""}});
   // Exact server-normalized receipt of an owned, dedicated link; not derived from user input.
   const snapshot={shortCode:code,domain:"geni.us",productUrl:amazon,destinationUrl:amazon,groupId:3,mode:"Simple",
     hasOverride:false,trackingCode:null,affiliationDisabled:false,skipAffiliateRedirect:false,
@@ -520,6 +520,7 @@ test("generated hardware code can only be retargeted under its exact grant and u
   assert.equal(parseHardware(await hardwareCall(worker,hardwareEdit,edit,conf)).status,"readback_verified");
   assert.equal(rows[0].ShortUrlCode,code);
   assert.equal(rows[0].ProductUrl,nextUrl);
+  assert.equal(rows[0].Notes,"");
   assert.equal(parseHardware(await hardwareCall(worker,hardwareEdit,edit,conf)).status,"already_current");
   assert.deepEqual(mutations.map(item=>item.pathname),["/v1/links/update"]);
   assert.equal(redirects.length,3);

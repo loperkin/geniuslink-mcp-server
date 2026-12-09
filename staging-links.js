@@ -316,6 +316,14 @@ function routesTo(actual, expected) {
   }
 }
 
+function hardwareEditMetadata(row) {
+  const metadata = editMetadata(row);
+  // Live Geniuslink changes an absent Notes field to "" after a retarget.
+  // Treat only those two no-note representations as equivalent on readback.
+  // The pre-write exact approved state hash is intentionally unchanged.
+  return {...metadata, notes: metadata.notes === "" ? null : metadata.notes};
+}
+
 async function apply(plan, env, account, original, verify = () => true, priorInventory = null, hardwareEdit = false) {
   const { action, groupId, shortCode, url } = plan;
   const generated = action === "create" && priorInventory !== null;
@@ -357,7 +365,7 @@ async function apply(plan, env, account, original, verify = () => true, priorInv
   }
   if (hardwareEdit) {
     if (!row || !original || savedRows.some(saved => saved !== row && sameHardwareProduct(saved, url)) ||
-        await digest(editMetadata(row)) !== await digest(editMetadata(original)) || !await verify(row)) {
+        await digest(hardwareEditMetadata(row)) !== await digest(hardwareEditMetadata(original)) || !await verify(row)) {
       throw new Error("Edit outcome unverified; do not retry");
     }
     return { status: "readback_verified", scope: "saved_configuration_and_affiliate_redirect", ...candidate(row) };

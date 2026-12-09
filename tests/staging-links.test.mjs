@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createStagingOptions } from "../staging-links.js";
+import { createAmazonCreateOnlyOptions, createStagingOptions } from "../staging-links.js";
 import { StagingApprovalLedger } from "../staging-approval-ledger.js";
 import { createWorker } from "../worker.js";
 
@@ -210,4 +210,36 @@ test("an explicitly supplied retailer tag must survive saved-route readback", as
   const plan = await options.call(previews, edit, env);
   await assert.rejects(options.call(writes, { ...edit, approval: plan.approval }, authorize(plan)),
     /outcome unverified/);
+});
+
+test("create-only MCP routes only approved canonical Amazon US creates", async t => {
+  const { mutations, rows } = fixture(t, [record(govee, "live")]);
+  const options = createAmazonCreateOnlyOptions();
+  const worker = createWorker(options);
+  const name = "geniuslink_create_amazon_us_link";
+  const rpc = async (method, params, conf = env) => (await (await worker.fetch(new Request("https://example.com/mcp", {
+    method: "POST", headers: { Authorization: "Bearer local-test" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+  }), conf)).json()).result;
+  const names = (await rpc("tools/list")).tools.map(item => item.name);
+  assert.ok(names.includes(name));
+  assert.ok(!names.includes(writes));
+  assert.equal(JSON.parse((await rpc("tools/call", { name: "geniuslink_api_status" })).content[0].text).mode, "staging-create-only");
+  const plan = await options.call(previews, create, env);
+  const args = { asin: "B0H6MDZC4R", groupId: 3, approval: plan.approval };
+  const conf = authorize(plan);
+  assert.equal((await rpc("tools/call", { name: writes, arguments: { ...create, action: "edit" } }, conf)).isError, true);
+  for (const invalid of [{ ...args, action: "edit" }, { ...args, url: govee },
+                         { ...args, asin: "https://www.amazon.com/dp/B0H6MDZC4R" },
+                         { ...args, asin: "B08L9NB7RD" }, { ...args, groupId: 4 }]) {
+    assert.equal((await rpc("tools/call", { name, arguments: invalid }, conf)).isError, true);
+  }
+  assert.equal((await rpc("tools/call", { name, arguments: args })).isError, true);
+  assert.equal(mutations.length, 0);
+  const first = await rpc("tools/call", { name, arguments: args }, conf);
+  assert.equal(JSON.parse(first.content[0].text).status, "readback_verified");
+  const second = await rpc("tools/call", { name, arguments: args }, conf);
+  assert.equal(JSON.parse(second.content[0].text).status, "reuse_existing");
+  assert.deepEqual(mutations.map(url => url.pathname), ["/v3/shorturls"]);
+  assert.equal(rows.find(row => row.ShortUrlCode === "live").ProductUrl, govee);
 });

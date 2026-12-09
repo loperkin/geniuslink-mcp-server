@@ -153,7 +153,7 @@ async function inventory(env, account) {
   for (let skip = 0; skip < 1500; skip += take) {
     const response = await api("/v1/links/list", env, { query: { take, skip, includeArchived: true } });
     if (account && field(response, "username") !== account) {
-      throw new Error("Scratch account identity could not be verified");
+      throw new Error("Configured Geniuslink account identity could not be verified");
     }
     const page = field(response, "results");
     if (!Array.isArray(page) || page.length > take) throw new Error("Unexpected Geniuslink inventory response");
@@ -263,7 +263,7 @@ function routesTo(actual, expected) {
   }
 }
 
-async function apply(plan, env, account, original) {
+async function apply(plan, env, account, original, verify = () => true) {
   const { action, groupId, shortCode, url } = plan;
   try {
     if (action === "create") {
@@ -280,7 +280,7 @@ async function apply(plan, env, account, original) {
   const row = findCode(await inventory(env, account), shortCode);
   if (!row || row.groupId !== groupId || row.archived || row.productUrl !== url ||
       row.mode?.toLowerCase() !== "simple" || row.hasOverride !== false ||
-      !routesTo(row.destinationUrl, url) ||
+      !routesTo(row.destinationUrl, url) || !verify(row) ||
       (original && await digest(editMetadata(row)) !== await digest(editMetadata(original)))) {
     throw new Error("Write outcome unverified. Inspect the dashboard before any further write");
   }
@@ -326,33 +326,124 @@ export function createStagingOptions(canWrite) {
 
 export { origin as stagingOrigin };
 
-/**
- * Requests admitted by the staging OAuth write scope can create one new
- * exact Amazon US Simple link. The existing operator approval, isolated-account
- * check, deterministic code, duplicate scan and single-use ledger still apply.
- */
-export function createAmazonCreateOnlyOptions() {
-  const common = createStagingOptions(true);
-  const readTools = createStagingOptions(false).tools;
-  const tool = {
-    name: "geniuslink_create_amazon_us_link",
-    description: "Create one exact Amazon US ASIN link from an approved staging preview. Cannot edit an existing link.",
-    inputSchema: schema({ asin: { type: "string", pattern: "^[A-Z0-9]{10}$" }, groupId: group, approval: string }, ["asin", "groupId", "approval"]),
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
-  };
+
+const asinPattern = /^[A-Z0-9]{10}$/;
+const managedCodePattern = /^pip[a-f0-9]{20}$/;
+const shaPattern = /^[a-f0-9]{64}$/;
+const asinField = { type: "string", pattern: asinPattern.source };
+const managedCodeField = { type: "string", pattern: managedCodePattern.source };
+const createHardware = "geniuslink_create_amazon_us_link";
+const editHardware = "geniuslink_edit_hardware_link";
+const hardwareTools = [
+  { name: createHardware, description: "Reuse or create an exact Amazon US Simple link permitted by the current hardware-guide policy.",
+    inputSchema: schema({ asin: asinField }, ["asin"]),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false } },
+  { name: editHardware, description: "Retarget a dedicated hardware-guide Simple link only when the exact old destination and state match the operator policy.",
+    inputSchema: schema({ shortCode: managedCodeField, expectedAsin: asinField, asin: asinField }, ["shortCode", "expectedAsin", "asin"]),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false } }
+];
+
+function matches(value, pattern) { return typeof value === "string" && pattern.test(value); }
+
+function exactKeys(value, keys) {
+  return value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function hardwarePolicy(env) {
+  const raw = env.GENIUSLINK_HARDWARE_WRITE_POLICY;
+  if (!raw || raw.length > 16384 || !env.GENIUSLINK_STAGING_APPROVAL_LEDGER) throw new Error("Hardware write policy unavailable");
+  let policy;
+  try { policy = JSON.parse(raw); } catch { throw new Error("Invalid hardware write policy"); }
+  const now = Date.now();
+  if (!exactKeys(policy, ["version", "account", "groupId", "expiresAt", "createAsins", "edits"]) ||
+      policy.version !== 1 || !matches(policy.account, /^[A-Za-z0-9_-]{1,80}$/) ||
+      !Number.isSafeInteger(policy.groupId) || policy.groupId < 1 ||
+      typeof policy.expiresAt !== "string" || !Number.isFinite(Date.parse(policy.expiresAt)) ||
+      Date.parse(policy.expiresAt) <= now || Date.parse(policy.expiresAt) > now + 8 * 86400_000 ||
+      !Array.isArray(policy.createAsins) || policy.createAsins.length > 20 ||
+      !policy.createAsins.every(asin => matches(asin, asinPattern)) ||
+      new Set(policy.createAsins).size !== policy.createAsins.length ||
+      !Array.isArray(policy.edits) || policy.edits.length > 20 ||
+      !policy.edits.every(edit => exactKeys(edit, ["shortCode", "fromAsin", "toAsin", "prior", "placement"]) &&
+        matches(edit.shortCode, managedCodePattern) && matches(edit.fromAsin, asinPattern) &&
+        matches(edit.toAsin, asinPattern) && edit.fromAsin !== edit.toAsin &&
+        matches(edit.prior, shaPattern) && edit.placement === "hardware-guide-only") ||
+      new Set(policy.edits.map(edit => edit.shortCode)).size !== policy.edits.length ||
+      new Set(policy.edits.map(edit => edit.toAsin)).size !== policy.edits.length ||
+      policy.edits.some(edit => policy.createAsins.includes(edit.toAsin))) {
+    throw new Error("Invalid or expired hardware write policy");
+  }
+  return policy;
+}
+
+function cleanHardwareUrl(asin) { return "https://www.amazon.com/dp/" + asin; }
+
+function safeHardwareRoute(row, url, groupId) {
+  return row && row.domain === "geni.us" && row.groupId === groupId &&
+    !row.archived && row.mode?.toLowerCase() === "simple" &&
+    row.hasOverride === false && row.affiliationDisabled === false &&
+    row.skipAffiliateRedirect === false && row.productUrl === url &&
+    routesTo(row.destinationUrl, url);
+}
+
+async function hardwareMutation(name, args, env) {
+  const isCreate = name === createHardware;
+  if (!exactKeys(args, isCreate ? ["asin"] : ["shortCode", "expectedAsin", "asin"]) ||
+      !matches(args.asin, asinPattern) || (!isCreate &&
+        (!matches(args.shortCode, managedCodePattern) || !matches(args.expectedAsin, asinPattern)))) {
+    throw new Error("Invalid exact hardware link request");
+  }
+  const policy = hardwarePolicy(env);
+  const { account, groupId } = policy;
+  const grant = isCreate ? null : policy.edits.find(edit => edit.shortCode === args.shortCode &&
+    edit.fromAsin === args.expectedAsin && edit.toAsin === args.asin);
+  if (isCreate ? !policy.createAsins.includes(args.asin) : !grant) throw new Error("Not permitted by the active hardware policy");
+
+  const url = cleanHardwareUrl(args.asin);
+  // Validate the generated URL against the existing retailer allowlist too.
+  approvedUrl(url, env, { direct: true });
+  const rows = await inventory(env, account);
+  const shortCode = isCreate ? "pip" + (await digest(["home-assistant-hardware", groupId, args.asin])).slice(0, 20) : args.shortCode;
+  const original = findCode(rows, shortCode);
+  const duplicates = rows.filter(row => sameProduct(row, url) && (isCreate || row.shortCode !== shortCode));
+  if (duplicates.length) {
+    const usable = duplicates.filter(row => safeHardwareRoute(row, url, groupId));
+    if (duplicates.length !== 1 || usable.length !== 1) throw new Error("Existing destination needs manual verification; do not duplicate");
+    return { status: "reuse_existing", ...candidate(usable[0]) };
+  }
+  if (!isCreate && safeHardwareRoute(original, url, groupId)) return { status: "already_current", ...candidate(original) };
+  if (isCreate && original) throw new Error("Managed short code already exists; do not overwrite");
+  if (!isCreate && (!safeHardwareRoute(original, cleanHardwareUrl(args.expectedAsin), groupId) ||
+      original.trackingCode || original.notes || original.applePreference || original.trackingPixels || original.postProcessing ||
+      await digest(original) !== grant.prior)) throw new Error("Existing link is not dedicated, not plain, or changed since approval");
+
+  // Serialize both operations at the durable admission boundary; a conflicting
+  // or uncertain attempt is reconciled by readback, not another vendor POST.
+  if (Date.now() >= Date.parse(policy.expiresAt)) throw new Error("Hardware write policy expired");
+  const claimKey = await digest({ scope: "hardware-guide", account, groupId, shortCode,
+    prior: grant?.prior ?? null, target: isCreate ? args.asin : null });
+  const claim = await env.GENIUSLINK_STAGING_APPROVAL_LEDGER.getByName(account)
+    .fetch("https://approval.internal/consume", { method: "POST", body: claimKey });
+  if (claim.status !== 201 || Date.now() >= Date.parse(policy.expiresAt)) {
+    throw new Error("Hardware operation consumed, expired, or unavailable; read back before retrying");
+  }
+  return apply({ action: isCreate ? "create" : "edit", groupId, shortCode, url }, env, account, original,
+    saved => safeHardwareRoute(saved, url, groupId));
+}
+
+export function createHardwareWriteOptions() {
+  const read = createStagingOptions(false);
   return {
-    tools: [...readTools, tool],
-    getMode: () => "staging-create-only",
+    tools: [...read.tools, ...hardwareTools],
+    getMode(env) {
+      try { hardwarePolicy(env); return "staging-hardware-create-edit"; }
+      catch { return "staging-hardware-policy-unavailable"; }
+    },
     async call(name, args, env) {
-      if (readTools.some(item => item.name === name)) return common.call(name, args, env);
-      if (name !== tool.name || !args || typeof args !== "object" || Array.isArray(args) ||
-          Object.keys(args).some(key => !["asin", "groupId", "approval"].includes(key)) ||
-          typeof args.asin !== "string" || !/^[A-Z0-9]{10}$/.test(args.asin)) {
-        throw new Error("Expected one exact Amazon US ASIN and its approved staging plan");
-      }
-      const url = "https://www.amazon.com/dp/" + args.asin;
-      return common.call("geniuslink_apply_simple_link",
-        { action: "create", url, groupId: args.groupId, approval: args.approval }, env);
+      if (read.tools.some(tool => tool.name === name)) return read.call(name, args, env);
+      if (!hardwareTools.some(tool => tool.name === name)) throw new Error("Unsupported hardware operation");
+      return hardwareMutation(name, args, env);
     }
   };
 }

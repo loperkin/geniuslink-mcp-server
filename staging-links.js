@@ -510,26 +510,27 @@ function hardwareAffiliateTag(env) {
   return tag;
 }
 
-async function verifyHardwareCreate(row, url, groupId, tag) {
+async function verifyHardwareCreate(row, url, groupId, tag, failure = () => false) {
   if (!row || row.domain !== "geni.us" || !matches(row.shortCode, /^[A-Za-z0-9]{1,80}$/) ||
       row.groupId !== groupId || row.archived || row.mode?.toLowerCase() !== "simple" ||
       row.hasOverride !== false || ![false, null].includes(row.affiliationDisabled) ||
-      row.skipAffiliateRedirect !== false) return false;
+      row.skipAffiliateRedirect !== false) return failure("saved link settings mismatch");
   const product = amazonProduct(row.productUrl, url);
   const proxy = hardwareProxy(row.destinationUrl);
   if (!product || !uniqueAllowed(product.searchParams, productParams) ||
       (row.destinationUrl !== url && (!proxy || proxy.tsid !== String(groupId) ||
-        proxy.destination !== url))) return false;
+        proxy.destination !== url))) return failure("saved target mismatch");
   // Do not follow redirects, forward API credentials, or expose Location.
   try {
     const response = await fetch(new URL("/" + row.shortCode, "https://geni.us"), {
       method: "HEAD", redirect: "manual", signal: AbortSignal.timeout(6000)
     });
-    if (![301, 302, 303, 307, 308].includes(response.status)) return false;
+    if (![301, 302, 303, 307, 308].includes(response.status)) return failure("public short link did not redirect (HTTP " + response.status + ")");
     const target = amazonProduct(response.headers.get("Location"), url, true);
-    const tags = target?.searchParams.getAll("tag");
-    return Boolean(tags?.length === 1 && tags[0] === tag);
-  } catch { return false; }
+    if (!target) return failure("redirect is not the exact Amazon US listing");
+    const tags = target.searchParams.getAll("tag");
+    return tags.length === 1 && tags[0] === tag ? true : failure("expected affiliate tag was not confirmed");
+  } catch { return failure("public redirect lookup failed"); }
 }
 
 async function hardwareMutation(name, args, env) {
@@ -617,8 +618,10 @@ export function createHardwareVerificationOptions() {
       const tag = hardwareAffiliateTag(env);
       const url = approvedUrl(cleanHardwareUrl(args.asin), env, {direct: true});
       const matching = (await inventory(env, account)).filter(row => sameHardwareProduct(row, url));
-      if (matching.length !== 1 || !await verifyHardwareCreate(matching[0], url, groupId, tag)) {
-        throw new Error("No unique verified existing hardware link");
+      if (matching.length !== 1) throw new Error("No unique exact product in inventory");
+      let reason;
+      if (!await verifyHardwareCreate(matching[0], url, groupId, tag, value => {reason = value; return false;})) {
+        throw new Error("Existing link not verified: " + reason);
       }
       return {status: "verified_existing", ...candidate(matching[0])};
     }

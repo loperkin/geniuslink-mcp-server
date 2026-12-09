@@ -21,7 +21,7 @@ const record = (url, code = "hwrU", extra = {}) => ({
   AffiliationDisabled: false, SkipAffiliateRedirect: false, HasOverride: false, LinkCreatorSetting: "Simple", ...extra
 });
 
-function fixture(t, startingRows, { timeout = false, editReadback = {}, username = "scratch" } = {}) {
+function fixture(t, startingRows, { timeout = false, editReadback = {}, username = "scratch", writeStatus = 200 } = {}) {
   const rows = startingRows.slice();
   const mutations = [];
   const reads = [];
@@ -36,6 +36,7 @@ function fixture(t, startingRows, { timeout = false, editReadback = {}, username
     }
     assert.equal(request.method, "POST");
     mutations.push(url);
+    if (writeStatus !== 200) return Response.json({errorMessage:"Provider details not for chat"}, {status:writeStatus});
     if (url.pathname === "/v3/shorturls") {
       const body = JSON.parse(request.body);
       assert.equal(body.groupId, 3);
@@ -287,4 +288,17 @@ test("expired policy, wrong account, and ambiguous existing links never mutate",
     assert.equal((await hardwareCall(worker, hardwareCreate, args, conf)).isError, true);
   }
   assert.equal(mutations.length, 0);
+});
+
+test("failed write reports only HTTP status after inventory reconciliation", async t => {
+  const { mutations, reads } = fixture(t, [], { writeStatus: 403 });
+  const worker = createWorker(createHardwareWriteOptions());
+  const conf = hardwareEnv();
+  const result = await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /create returned HTTP 403; no matching short code/);
+  assert.doesNotMatch(result.content[0].text, /Provider details/);
+  assert.equal(reads.length, 2);
+  await hardwareCall(worker, hardwareCreate, {asin: oldAsin}, conf);
+  assert.equal(mutations.length, 1);
 });

@@ -325,3 +325,34 @@ export function createStagingOptions(canWrite) {
 }
 
 export { origin as stagingOrigin };
+
+/**
+ * Requests admitted by the staging OAuth write scope can create one new
+ * exact Amazon US Simple link. The existing operator approval, isolated-account
+ * check, deterministic code, duplicate scan and single-use ledger still apply.
+ */
+export function createAmazonCreateOnlyOptions() {
+  const common = createStagingOptions(true);
+  const readTools = createStagingOptions(false).tools;
+  const tool = {
+    name: "geniuslink_create_amazon_us_link",
+    description: "Create one exact Amazon US ASIN link from an approved staging preview. Cannot edit an existing link.",
+    inputSchema: schema({ asin: { type: "string", pattern: "^[A-Z0-9]{10}$" }, groupId: group, approval: string }, ["asin", "groupId", "approval"]),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false }
+  };
+  return {
+    tools: [...readTools, tool],
+    getMode: () => "staging-create-only",
+    async call(name, args, env) {
+      if (readTools.some(item => item.name === name)) return common.call(name, args, env);
+      if (name !== tool.name || !args || typeof args !== "object" || Array.isArray(args) ||
+          Object.keys(args).some(key => !["asin", "groupId", "approval"].includes(key)) ||
+          typeof args.asin !== "string" || !/^[A-Z0-9]{10}$/.test(args.asin)) {
+        throw new Error("Expected one exact Amazon US ASIN and its approved staging plan");
+      }
+      const url = "https://www.amazon.com/dp/" + args.asin;
+      return common.call("geniuslink_apply_simple_link",
+        { action: "create", url, groupId: args.groupId, approval: args.approval }, env);
+    }
+  };
+}

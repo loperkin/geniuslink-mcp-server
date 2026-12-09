@@ -90,15 +90,57 @@ async function digest(value) {
   return Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
+// Fixed labels only: no upstream strings, URLs or headers are exposed.
+const validationCodes = new Set([
+  "ArgumentException", "ArgumentNullException", "ArgumentOutOfRangeException",
+  "ValidationException", "BadRequest", "InvalidArgument", "InvalidParameter",
+  "MissingArgument", "MissingParameter", "InvalidUrl", "InvalidGroupId",
+  "InvalidVanityCode", "VanityCodeAlreadyExists", "AlreadyExists",
+  "NotEmpty", "NotNull", "Length", "MaximumLength", "RegularExpression"
+]);
+const validationFields = new Map([["url","url"], ["groupid","groupId"], ["vanitycode","vanityCode"]]);
+
+async function createValidationSummary(response) {
+  const limit = 8192;
+  if (!response.body || Number(response.headers.get("content-length")) > limit) return "unavailable";
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  try {
+    let size = 0, raw = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) return "unavailable";
+      raw += decoder.decode(value, {stream:true});
+    }
+    const data = JSON.parse(raw + decoder.decode());
+    const status = data?.ResponseStatus ?? data?.responseStatus ?? data;
+    const entries = status?.Errors ?? status?.errors;
+    const code = status?.ErrorCode ?? status?.errorCode;
+    const known = new Set(), fields = new Set();
+    if (validationCodes.has(code)) known.add(code);
+    for (const item of Array.isArray(entries) ? entries.slice(0, 10) : []) {
+      const c = item?.ErrorCode ?? item?.errorCode;
+      const name = item?.FieldName ?? item?.fieldName;
+      if (validationCodes.has(c)) known.add(c);
+      if (typeof name === "string" && validationFields.has(name.toLowerCase())) fields.add(validationFields.get(name.toLowerCase()));
+    }
+    return [known.size ? [...known].sort().join(", ") : "unrecognized or missing code",
+      ...(fields.size ? ["fields: " + [...fields].sort().join(", ")] : [])].join("; ");
+  } catch { return "unavailable"; }
+  finally { void reader.cancel().catch(() => {}); }
+}
+
 class GeniuslinkHttpError extends Error {
-  constructor(status) {
+  constructor(status, validation = null) {
     super("Geniuslink API returned HTTP " + status);
     this.status = status;
+    this.validation = validation;
   }
 }
 
 async function api(path, env, options = {}) {
-  const { method = "GET", data, query, fetcher = fetch } = options;
+  const { method = "GET", data, query, diagnoseCreate = false, fetcher = fetch } = options;
   if (!env.GENIUSLINK_API_KEY || !env.GENIUSLINK_API_SECRET) throw new Error("Geniuslink credentials unavailable");
   const url = new URL(path, API);
   for (const [name, value] of Object.entries(query || {})) url.searchParams.set(name, String(value));
@@ -111,7 +153,11 @@ async function api(path, env, options = {}) {
     method, headers, redirect: "manual", signal: AbortSignal.timeout(15000),
     body: data ? JSON.stringify(data) : undefined
   });
-  if (!response.ok) throw new GeniuslinkHttpError(response.status);
+  if (!response.ok) {
+    const validation = diagnoseCreate && path === "/v3/shorturls" && method === "POST" && response.status === 400
+      ? await createValidationSummary(response) : null;
+    throw new GeniuslinkHttpError(response.status, validation);
+  }
   if (Number(response.headers.get("content-length") || 0) > 1048576) throw new Error("Geniuslink response too large");
   const raw = await response.text();
   if (raw.length > 1048576) throw new Error("Geniuslink response too large");
@@ -270,12 +316,12 @@ function routesTo(actual, expected) {
   }
 }
 
-async function apply(plan, env, account, original, verify = () => true) {
+async function apply(plan, env, account, original, verify = () => true, diagnoseCreate = false) {
   const { action, groupId, shortCode, url } = plan;
-  let upstreamStatus = null;
+  let upstreamStatus = null, validation = null;
   try {
     if (action === "create") {
-      await api("/v3/shorturls", env, { method: "POST", query: { url, groupId, vanityCode: shortCode } });
+      await api("/v3/shorturls", env, { method: "POST", diagnoseCreate, query: { url, groupId, vanityCode: shortCode } });
     } else {
       await api("/v1/links/update", env, {
         method: "POST", query: { ShortUrlCode: shortCode, Domain: "geni.us", Tsid: groupId, NewUrl: url }
@@ -283,13 +329,14 @@ async function apply(plan, env, account, original, verify = () => true) {
     }
   } catch (error) {
     // A timeout or conflict may follow a successful write. Reconcile once;
-    // retain only the HTTP status, never the provider response body.
-    if (error instanceof GeniuslinkHttpError) upstreamStatus = error.status;
+    // Report only HTTP status and fixed validation labels after readback.
+    if (error instanceof GeniuslinkHttpError) { upstreamStatus = error.status; validation = error.validation; }
   }
   const row = findCode(await inventory(env, account), shortCode);
   if (!row && upstreamStatus !== null) {
     throw new Error("Geniuslink " + action + " returned HTTP " + upstreamStatus +
-      "; no matching short code in inventory. Do not retry blindly");
+      "; no matching short code in inventory. Do not retry blindly" +
+      (validation ? ". Validation: " + validation : ""));
   }
   if (!row || row.groupId !== groupId || row.archived || row.productUrl !== url ||
       row.mode?.toLowerCase() !== "simple" || row.hasOverride !== false ||
@@ -442,7 +489,7 @@ async function hardwareMutation(name, args, env) {
     throw new Error("Hardware operation consumed, expired, or unavailable; read back before retrying");
   }
   return apply({ action: isCreate ? "create" : "edit", groupId, shortCode, url }, env, account, original,
-    saved => safeHardwareRoute(saved, url, groupId));
+    saved => safeHardwareRoute(saved, url, groupId), isCreate);
 }
 
 export function createHardwareWriteOptions() {

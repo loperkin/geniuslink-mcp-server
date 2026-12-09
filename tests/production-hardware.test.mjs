@@ -52,3 +52,43 @@ test("valid production verifier reads exact inventory and checks one fixed US pr
   assert.equal(got.status,"verified_existing");
   assert.deepEqual(requests,[["https://api.geni.us","GET"],["https://geni.us","HEAD"]]);
 });
+
+test("post-edit no-note normalization is narrow and leaves exact approval intact", async t => {
+  const code="Example1", oldAsin="B0FLQ11KZZ", newAsin="B0FXX2GBPL", groupId=449810;
+  const product=asin=>"https://www.amazon.com/dp/"+asin;
+  const proxy=asin=>"https://geni.us/Proxy.ashx?TSID="+groupId+"&GR_URL="+encodeURIComponent(product(asin));
+  for(const fixture of [
+    {oldNotes:undefined,newNotes:"",ok:true,posts:1},
+    {oldNotes:undefined,newNotes:"Keep real notes",ok:false,posts:1},
+    {oldNotes:undefined,newNotes:" ",ok:false,posts:1},
+    {oldNotes:"",newNotes:"",ok:false,posts:0},
+    {oldNotes:undefined,newNotes:"",changeMetadata:true,ok:false,posts:1},
+  ]) await t.test(JSON.stringify(fixture), async sub => {
+    let asin=oldAsin, notes=fixture.oldNotes, posts=0, archived=false;
+    sub.mock.method(globalThis,"fetch",async (url,request)=>{
+      if(request.method==="HEAD") return new Response(null,{status:302,headers:{Location:product(asin)+"?tag=expected-20"}});
+      if(request.method==="POST") {
+        assert.equal(url.pathname,"/v1/links/update");
+        assert.equal(url.searchParams.get("ShortUrlCode"),code);
+        assert.equal(url.searchParams.get("NewUrl"),product(newAsin));
+        posts++; asin=newAsin; notes=fixture.newNotes; archived=!!fixture.changeMetadata;
+        return Response.json({});
+      }
+      return Response.json({Username:"example",Results:[{ShortUrlCode:code,Domain:"geni.us",ProductUrl:product(asin),
+        DestinationUrl:proxy(asin),Tsid:groupId,LinkCreatorSetting:"Simple",HasOverride:false,
+        SkipAffiliateRedirect:false,IsArchived:archived,...(notes===undefined?{}:{Notes:notes})}]});
+    });
+    const original={shortCode:code,domain:"geni.us",productUrl:product(oldAsin),destinationUrl:proxy(oldAsin),groupId,
+      mode:"Simple",hasOverride:false,trackingCode:null,affiliationDisabled:null,skipAffiliateRedirect:false,
+      notes:null,applePreference:null,trackingPixels:null,postProcessing:null,archived:false};
+    const prior=Buffer.from(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(original)))).toString("hex");
+    const call=()=>writes.call("geniuslink_edit_hardware_link",{shortCode:code,expectedAsin:oldAsin,asin:newAsin},{
+      GENIUSLINK_API_KEY:"fixture",GENIUSLINK_API_SECRET:"fixture",GENIUSLINK_HARDWARE_AMAZON_US_TAG:"expected-20",
+      GENIUSLINK_HARDWARE_APPROVAL_LEDGER:{getByName:()=>({fetch:async()=>new Response(null,{status:201})})},
+      GENIUSLINK_HARDWARE_WRITE_POLICY:JSON.stringify({version:1,account:"example",groupId,expiresAt:new Date(Date.now()+60_000).toISOString(),
+        createAsins:[],edits:[{shortCode:code,fromAsin:oldAsin,toAsin:newAsin,prior,placement:"hardware-guide-only"}]})});
+    if(fixture.ok) assert.equal((await call()).status,"readback_verified");
+    else await assert.rejects(call,/Edit outcome unverified|changed since approval/);
+    assert.equal(posts,fixture.posts);
+  });
+});
